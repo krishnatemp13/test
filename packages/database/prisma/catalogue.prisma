@@ -1,0 +1,160 @@
+enum CatalogueStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+enum VariantStatus {
+  ACTIVE
+  ARCHIVED
+}
+
+enum AttributeType {
+  TEXT
+  SELECT
+}
+
+model ParentCategory {
+  id             String          @id @default(cuid())
+  name           String
+  slug           String          @unique
+  description    String          @default("")
+  imageId        String?
+  image          Media?          @relation("ParentImage", fields: [imageId], references: [id], onDelete: Restrict)
+  seoTitle       String?
+  seoDescription String?
+  status         CatalogueStatus @default(DRAFT)
+  sortOrder      Int             @default(0)
+  showInMenu     Boolean         @default(true)
+  version        Int             @default(1)
+  categories     Category[]
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  @@index([status, sortOrder, id])
+  @@index([imageId])
+}
+
+model Category {
+  id             String            @id @default(cuid())
+  parentId       String
+  parent         ParentCategory    @relation(fields: [parentId], references: [id], onDelete: Restrict)
+  name           String
+  slug           String
+  description    String            @default("")
+  imageId        String?
+  image          Media?            @relation("CategoryImage", fields: [imageId], references: [id], onDelete: Restrict)
+  seoTitle       String?
+  seoDescription String?
+  status         CatalogueStatus   @default(DRAFT)
+  sortOrder      Int               @default(0)
+  filterKeys     String[]          @default([])
+  version        Int               @default(1)
+  products       ProductCategory[]
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+
+  @@unique([parentId, slug])
+  @@index([parentId, status, sortOrder, id])
+  @@index([status, sortOrder, id])
+  @@index([imageId])
+}
+
+model Product {
+  id                String            @id @default(cuid())
+  name              String
+  slug              String            @unique
+  description       String            @default("")
+  shortDescription  String            @default("")
+  tags              String[]          @default([])
+  attributes        Json              @default("{}")
+  optionDefinitions Json              @default("[]")
+  seoTitle          String?
+  seoDescription    String?
+  youtubeUrl        String?
+  sizeGuideId       String?
+  sizeGuide         Media?            @relation("SizeGuide", fields: [sizeGuideId], references: [id], onDelete: Restrict)
+  status            CatalogueStatus   @default(DRAFT)
+  publishedAt       DateTime?
+  version           Int               @default(1)
+  categories        ProductCategory[]
+  variants          ProductVariant[]
+  media             ProductMedia[]
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  @@index([name, id])
+  @@index([status, name, id])
+  @@index([sizeGuideId])
+  @@index([tags], type: Gin)
+}
+
+model ProductCategory {
+  productId  String
+  categoryId String
+  product    Product  @relation(fields: [productId], references: [id], onDelete: Restrict)
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  isPrimary  Boolean  @default(false)
+
+  @@id([productId, categoryId])
+  @@index([categoryId, productId])
+}
+
+model ProductVariant {
+  id                 String        @id @default(cuid())
+  productId          String
+  product            Product       @relation(fields: [productId], references: [id], onDelete: Restrict)
+  sku                String        @unique
+  options            Json          @default("{}")
+  retailPricePaise   Int
+  compareAtPricePaise Int?
+  wholesalePricePaise Int?
+  wholesaleMinQty    Int           @default(1)
+  weightGrams        Int?
+  sortOrder          Int           @default(0)
+  status             VariantStatus @default(ACTIVE)
+  version            Int           @default(1)
+  inventory          Inventory?
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  @@index([productId, status, sortOrder, id])
+}
+
+model ProductMedia {
+  productId String
+  mediaId   String
+  sortOrder Int
+  product   Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+  media     Media   @relation(fields: [mediaId], references: [id], onDelete: Restrict)
+
+  @@id([productId, mediaId])
+  @@unique([productId, sortOrder])
+  @@index([mediaId])
+}
+
+model Attribute {
+  id        String        @id @default(cuid())
+  key       String        @unique
+  label     String
+  type      AttributeType @default(TEXT)
+  values    String[]      @default([])
+  version   Int           @default(1)
+  createdAt DateTime      @default(now())
+  updatedAt DateTime      @updatedAt
+}
+
+enum SlugTarget {
+  PARENT
+  CATEGORY
+  PRODUCT
+}
+
+model SlugRedirect {
+  fromPath   String     @id
+  targetType SlugTarget
+  targetId   String
+  createdAt  DateTime   @default(now())
+
+  @@index([targetType, targetId])
+}

@@ -1,0 +1,13 @@
+node_modules
+dist
+build
+.next
+.turbo
+coverage
+pnpm-lock.yaml
+packages/database/prisma/migrations
+apps/store/next-env.d.ts
+
+# Reference snapshots; format the active runbooks under docs/ instead.
+ShopWithBNS-*.md
+ShopWithBNS-Updated-System-Map.html

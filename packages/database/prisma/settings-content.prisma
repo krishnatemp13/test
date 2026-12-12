@@ -1,0 +1,164 @@
+model StoreSettings {
+  id                        String   @id @default("store")
+  version                   Int      @default(1)
+  shopName                  String   @default("ShopWithBNS")
+  address                   String?
+  phone                     String?
+  whatsappNumber            String?
+  email                     String?
+  hours                     String?
+  mapUrl                    String?
+  deliveryEnabled           Boolean  @default(false)
+  deliveryFlatFeePaise      Int      @default(0)
+  freeDeliveryThresholdPaise Int?
+  storePickupEnabled        Boolean  @default(false)
+  blockedPincodes           String[] @default([])
+  cashOnDeliveryEnabled     Boolean  @default(false)
+  cashOnDeliveryLimitPaise  Int?
+  cashOnDeliveryFeePaise    Int      @default(0)
+  wholesaleProgramEnabled   Boolean  @default(false)
+  wholesaleApplyLinkVisible Boolean  @default(false)
+  updatedAt                 DateTime @updatedAt
+}
+
+model StoreContent {
+  id                 String                  @id @default("store")
+  version            Int                     @default(1)
+  announcementActive Boolean                 @default(false)
+  announcementText   String?
+  announcementTargetKind  StoreContentTargetKind?
+  announcementTargetValue String?
+  banners            StoreBanner[]
+  featuredCategories StoreFeaturedCategory[]
+  featuredProducts   StoreFeaturedProduct[]
+  menuItems          StoreMenuItem[]
+  pages              StorePage[]
+  updatedAt          DateTime                @updatedAt
+}
+
+// Catalogue and media IDs are validated by the admin write and resolved again
+// for preview. They do not add relation backrefs to those modules' models.
+model StoreBanner {
+  id            String             @id
+  contentId     String
+  content       StoreContent       @relation(fields: [contentId], references: [id], onDelete: Cascade)
+  title         String
+  imageId       String?
+  mobileImageId String?
+  targetKind    StoreContentTargetKind?
+  targetValue   String?
+  startsAt      DateTime?
+  endsAt        DateTime?
+  status        StoreContentStatus @default(DRAFT)
+  position      Int
+
+  @@unique([contentId, position])
+  @@index([contentId, status, startsAt, endsAt])
+}
+
+model StoreFeaturedCategory {
+  contentId  String
+  content    StoreContent              @relation(fields: [contentId], references: [id], onDelete: Cascade)
+  kind       StoreFeaturedCategoryKind
+  categoryId String
+  position   Int
+
+  @@id([contentId, kind, categoryId])
+  @@unique([contentId, position])
+}
+
+model StoreFeaturedProduct {
+  contentId String
+  content   StoreContent @relation(fields: [contentId], references: [id], onDelete: Cascade)
+  productId String
+  position  Int
+
+  @@id([contentId, productId])
+  @@unique([contentId, position])
+}
+
+model StoreMenuItem {
+  id          String               @id
+  contentId   String
+  content     StoreContent         @relation(fields: [contentId], references: [id], onDelete: Cascade)
+  location    StoreMenuLocation
+  label       String
+  targetKind  StoreContentTargetKind?
+  targetValue String?
+  status      StoreContentStatus   @default(DRAFT)
+  position    Int
+  items       StoreMenuChild[]
+
+  @@unique([contentId, location, position])
+}
+
+model StoreMenuChild {
+  id          String              @id
+  menuItemId  String
+  menuItem    StoreMenuItem       @relation(fields: [menuItemId], references: [id], onDelete: Cascade)
+  label       String
+  targetKind  StoreContentTargetKind
+  targetValue String
+  status      StoreContentStatus  @default(DRAFT)
+  position    Int
+
+  @@unique([menuItemId, position])
+}
+
+model StorePage {
+  id        String             @id
+  contentId String
+  content   StoreContent       @relation(fields: [contentId], references: [id], onDelete: Cascade)
+  kind      StorePageKind
+  slug      String
+  title     String
+  status    StoreContentStatus @default(DRAFT)
+  position  Int
+  blocks    StorePageBlock[]
+
+  @@unique([contentId, slug])
+  @@unique([contentId, position])
+}
+
+model StorePageBlock {
+  pageId   String
+  page     StorePage          @relation(fields: [pageId], references: [id], onDelete: Cascade)
+  kind     StorePageBlockKind
+  text     String
+  position Int
+
+  @@id([pageId, position])
+}
+
+enum StoreContentStatus {
+  DRAFT
+  PUBLISHED
+}
+
+enum StoreFeaturedCategoryKind {
+  PARENT_CATEGORY
+  CATEGORY
+}
+
+enum StoreMenuLocation {
+  HEADER
+  FOOTER
+}
+
+enum StoreContentTargetKind {
+  URL
+  PARENT_CATEGORY
+  CATEGORY
+  PRODUCT
+  PAGE
+}
+
+enum StorePageKind {
+  INFO
+  POLICY
+}
+
+enum StorePageBlockKind {
+  HEADING
+  PARAGRAPH
+}

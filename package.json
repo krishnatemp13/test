@@ -1,0 +1,33 @@
+{
+  "name": "shopbns",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@12.28.0",
+  "scripts": {
+    "dev": "turbo run dev",
+    "build": "turbo run build",
+    "lint": "turbo run lint",
+    "typecheck": "turbo run typecheck",
+    "test": "turbo run test",
+    "clean": "turbo run clean",
+    "format": "prettier --write \"**/*.{ts,cts,tsx,js,cjs,mjs,jsx,css,html,md,json,yml,yaml}\"",
+    "format:check": "prettier --check \"**/*.{ts,cts,tsx,js,cjs,mjs,jsx,css,html,md,json,yml,yaml}\"",
+    "db:generate": "pnpm --filter @shopbns/database exec prisma generate",
+    "db:migrate": "pnpm --filter @shopbns/database exec prisma migrate dev",
+    "db:deploy": "pnpm --filter @shopbns/database exec prisma migrate deploy",
+    "db:studio": "pnpm --filter @shopbns/database exec prisma studio",
+    "db:seed": "pnpm --filter @shopbns/database run seed",
+    "test:targets": "node --test scripts/test-targets.test.cjs",
+    "test:db:prepare": "node scripts/prepare-test-db.cjs",
+    "test:db:seed:phase2": "node scripts/seed-phase2.cjs",
+    "phase2:verify": "pnpm phase1:verify",
+    "phase1:verify": "pnpm test:targets && pnpm db:generate && pnpm format:check && pnpm lint && pnpm typecheck && pnpm test:db:prepare && pnpm test && pnpm build"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "devDependencies": {
+    "prettier": "3.10.2",
+    "turbo": "2.11.14"
+  }
+}

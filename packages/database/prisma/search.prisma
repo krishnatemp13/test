@@ -1,0 +1,52 @@
+// No Product foreign key: a deleted product must still be removed from search.
+model SearchOutbox {
+  productId       String    @id
+  revision        String    @default(uuid())
+  requestedAt     DateTime  @default(now())
+  availableAt     DateTime  @default(now())
+  attempts        Int       @default(0)
+  lastFailureCode String?
+  lastFailedAt    DateTime?
+
+  @@index([availableAt, productId])
+  @@index([lastFailedAt, productId])
+}
+
+// One catalogue index per database. Settings and reindex progress have independent retry state.
+model SearchIndexState {
+  id                     String             @id
+  synonymGroups          Json               @default("[]")
+  synonymRevision        Int                @default(0)
+  appliedSynonymRevision Int                @default(-1)
+  settingsAttempts       Int                @default(0)
+  settingsRetryAt        DateTime?
+  settingsFailureCode    String?
+  settingsFailedAt       DateTime?
+  lastIndexedAt          DateTime?
+  reindexPhase           SearchReindexPhase @default(IDLE)
+  reindexRequestedAt     DateTime?
+  reindexStartedAt       DateTime?
+  reindexCompletedAt     DateTime?
+  reindexCursor          String?
+  reindexOffset          Int                @default(0)
+  reindexIndexed         Int                @default(0)
+  reindexRemoved         Int                @default(0)
+  reindexAttempts        Int                @default(0)
+  reindexRetryAt         DateTime?
+  reindexFailureCode     String?
+  reindexFailedAt        DateTime?
+}
+
+// Snapshot stale candidates before removing any document; verify them again before deletion.
+model SearchReindexCandidate {
+  productId String @id
+}
+
+enum SearchReindexPhase {
+  IDLE
+  QUEUED
+  INDEXING
+  SCANNING_INDEX
+  RECONCILING
+  COMPLETE
+}

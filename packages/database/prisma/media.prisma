@@ -1,0 +1,43 @@
+enum MediaKind {
+  IMAGE
+}
+
+enum MediaStorageProvider {
+  FILESYSTEM
+  S3
+}
+
+model Media {
+  id               String               @id @default(cuid())
+  kind             MediaKind            @default(IMAGE)
+  storageProvider  MediaStorageProvider
+  storageKey       String               @unique
+  url              String
+  alt              String
+  width            Int
+  height           Int
+  bytes            Int
+  mimeType         String
+  createdBy        String
+  createdAt        DateTime             @default(now())
+  derivatives      MediaDerivative[]
+  products         ProductMedia[]
+  parentCategories ParentCategory[]     @relation("ParentImage")
+  categories       Category[]           @relation("CategoryImage")
+  sizeGuides       Product[]            @relation("SizeGuide")
+
+  @@index([createdAt, id])
+}
+
+model MediaDerivative {
+  mediaId     String
+  targetWidth Int
+  storageKey  String @unique
+  url         String
+  width       Int
+  height      Int
+  bytes       Int
+  media       Media  @relation(fields: [mediaId], references: [id], onDelete: Cascade)
+
+  @@id([mediaId, targetWidth])
+}

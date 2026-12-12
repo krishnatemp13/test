@@ -1,0 +1,18 @@
+{
+  "name": "@shopbns/types",
+  "version": "0.0.1",
+  "private": true,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@shopbns/config": "workspace:*",
+    "typescript": "catalog:"
+  }
+}

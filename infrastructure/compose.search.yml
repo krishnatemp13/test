@@ -1,0 +1,12 @@
+name: shopbns-search
+services:
+  meilisearch:
+    image: getmeili/meilisearch:v1.15.0
+    environment:
+      MEILI_ENV: production
+      MEILI_NO_ANALYTICS: "true"
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?Set a local Meilisearch key of at least 16 characters}
+    ports: ["127.0.0.1:7700:7700"]
+    volumes: ["search_data:/meili_data"]
+volumes:
+  search_data:

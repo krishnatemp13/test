@@ -1,0 +1,2176 @@
+ShopWithBNS Phase 1 Installer — Part 2
+
+Append this to the same shopbns-phase1-installer.ps1 file, directly below where Part 1 ended.
+
+Part 1 ended mid-way through writing apps/api/src/auth/admin-auth.service.ts. Delete that incomplete final W "apps/api/src/auth/admin-auth.service.ts" @'... block from the end of your file, then paste everything in section 2 below. The script in this part re-writes that file completely and then finishes the job: remaining backend files, ERP, storefront, tests, CI, dependency install, database migration, seed, and the full verification run.
+
+1. Corrections applied in this part
+
+Issue found in Part 1	Fix in Part 2
+z.coerce.boolean() converts the string "false" to true, so COOKIE_SECURE=false would have enabled secure cookies in development and broken local login	env.schema.ts is overwritten with an explicit "true"/"false" enum transform
+ts-jest isolatedModules passed as a transform option is deprecated and prints a warning on every run	Moved into tsconfig.json; apps/api/package.json is overwritten
+next lint is removed in Next 16	Next pinned to ^15, and the storefront lint script calls ESLint directly
+Tailwind 4 removed the JS config format used by the shared brand preset	Tailwind pinned to ^3 in both frontends
+Prisma 7 and 8 are ESM-only with required driver adapters, incompatible with the NestJS CommonJS build	Prisma pinned to ^6
+
+Every other package installs at @latest and is then frozen by pnpm-lock.yaml.
+
+2. The rest of the installer
+
+# ============================================================
+#  PART 2 — append below Part 1
+# ============================================================
+
+# ---------- Corrections to Part 1 files ----------
+Step "Apply corrections"
+
+W "apps/api/src/core/config/env.schema.ts" @'
+import { z } from "zod";
+
+const boolString = z
+  .enum(["true", "false"])
+  .default("false")
+  .transform((v) => v === "true");
+
+export const EnvSchema = z.object({
+  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  PORT: z.coerce.number().int().min(1).max(65535).default(4000),
+  LOG_LEVEL: z.enum(["fatal", "error", "warn", "info", "debug", "trace"]).default("info"),
+  DATABASE_URL: z.string().min(1),
+  REDIS_URL: z.string().min(1),
+  CORS_ORIGINS: z.string().default("http://localhost:5173,http://localhost:3000"),
+  SESSION_SECRET: z.string().min(32, "SESSION_SECRET must be at least 32 characters"),
+  SESSION_COOKIE_NAME: z.string().default("bns_adm_sid"),
+  SESSION_TTL_SECONDS: z.coerce.number().int().min(60).default(43200),
+  CHALLENGE_TTL_SECONDS: z.coerce.number().int().min(30).max(900).default(300),
+  COOKIE_SECURE: boolString,
+  COOKIE_SAMESITE: z.enum(["lax", "strict", "none"]).default("lax"),
+  TOTP_ISSUER: z.string().default("ShopWithBNS"),
+  ADMIN_LOGIN_MAX_PER_15MIN: z.coerce.number().int().min(1).default(5),
+  ADMIN_LOGIN_LOCK_SECONDS: z.coerce.number().int().min(60).default(900)
+});
+
+export type Env = z.infer<typeof EnvSchema>;
+'@
+
+W "apps/api/package.json" @'
+{
+  "name": "@shopbns/api",
+  "version": "0.0.1",
+  "private": true,
+  "scripts": {
+    "dev": "nest start --watch",
+    "build": "nest build",
+    "start": "node dist/main.js",
+    "lint": "eslint src test",
+    "typecheck": "tsc --noEmit",
+    "test": "jest --runInBand --forceExit",
+    "clean": "rimraf dist coverage"
+  },
+  "jest": {
+    "testEnvironment": "node",
+    "moduleFileExtensions": ["ts", "js", "json"],
+    "rootDir": ".",
+    "testRegex": ".*\\.(spec|e2e-spec)\\.ts$",
+    "transform": { "^.+\\.ts$": ["ts-jest", { "tsconfig": "tsconfig.json" }] },
+    "testTimeout": 40000,
+    "setupFiles": ["<rootDir>/test/setup.ts"],
+    "moduleNameMapper": { "^@shopbns/types$": "<rootDir>/../../packages/types/src/index.ts" }
+  }
+}
+'@
+
+W "apps/api/tsconfig.json" @'
+{
+  "extends": "@shopbns/config/tsconfig/node.json",
+  "compilerOptions": {
+    "outDir": "./dist",
+    "sourceMap": true,
+    "isolatedModules": true,
+    "types": ["node", "jest"],
+    "paths": { "@shopbns/types": ["../../packages/types/src/index.ts"] },
+    "baseUrl": "."
+  },
+  "include": ["src", "test"]
+}
+'@
+
+# ---------- apps/api : auth service (complete) ----------
+Step "Write admin authentication"
+
+W "apps/api/src/auth/admin-auth.service.ts" @'
+import {
+  Injectable,
+  UnauthorizedException,
+  ForbiddenException,
+  ConflictException
+} from "@nestjs/common";
+import type { Response } from "express";
+import * as argon2 from "argon2";
+import { authenticator } from "otplib";
+import { PrismaService } from "../core/prisma/prisma.service";
+import { EnvService } from "../core/config/env.service";
+import { AuditService } from "../audit/audit.service";
+import { SessionService } from "./session.service";
+import { LoginLimiterService } from "./login-limiter.service";
+
+export interface LoginInput {
+  email: string;
+  password: string;
+}
+
+export interface VerifyInput {
+  challengeToken: string;
+  code: string;
+}
+
+@Injectable()
+export class AdminAuthService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly env: EnvService,
+    private readonly sessions: SessionService,
+    private readonly limiter: LoginLimiterService,
+    private readonly audit: AuditService
+  ) {
+    authenticator.options = { step: 30, window: 1 };
+  }
+
+  async login(input: LoginInput, ip: string, res: Response) {
+    const email = input.email.toLowerCase();
+    await this.limiter.assertAllowed(email, ip);
+
+    const admin = await this.prisma.adminUser.findUnique({ where: { email } });
+    const valid =
+      admin !== null &&
+      (await argon2.verify(admin.passwordHash, input.password).catch(() => false));
+
+    if (admin === null || !valid) {
+      await this.limiter.recordFailure(email, ip);
+      await this.audit.write({
+        actorType: "ANONYMOUS",
+        action: "ADMIN_LOGIN_FAILED",
+        metadata: { ip }
+      });
+      throw new UnauthorizedException({
+        code: "INVALID_CREDENTIALS",
+        message: "Email or password is incorrect."
+      });
+    }
+
+    if (admin.status !== "ACTIVE") {
+      throw new ForbiddenException({
+        code: "ADMIN_DISABLED",
+        message: "This administrator account is disabled."
+      });
+    }
+
+    await this.limiter.clearEmail(email);
+
+    if (!admin.totpConfirmed || admin.totpSecret === null) {
+      await this.sessions.createSession(res, admin.id, true);
+      return { status: "totp_setup_required" as const };
+    }
+
+    const challengeToken = await this.sessions.createChallenge(admin.id);
+    return { status: "totp_required" as const, challengeToken };
+  }
+
+  async verifyTotp(input: VerifyInput, res: Response) {
+    const challenge = await this.sessions.consumeChallenge(input.challengeToken);
+    if (challenge === null) {
+      throw new UnauthorizedException({
+        code: "INVALID_CHALLENGE",
+        message: "The login challenge is invalid or expired."
+      });
+    }
+
+    const admin = await this.prisma.adminUser.findUnique({
+      where: { id: challenge.adminId }
+    });
+
+    const ok =
+      admin !== null &&
+      admin.totpSecret !== null &&
+      admin.totpConfirmed &&
+      authenticator.check(input.code, admin.totpSecret);
+
+    if (!ok || admin === null) {
+      throw new UnauthorizedException({
+        code: "INVALID_TOTP",
+        message: "The authentication code is invalid."
+      });
+    }
+
+    await this.sessions.createSession(res, admin.id, false);
+    await this.prisma.adminUser.update({
+      where: { id: admin.id },
+      data: { lastLoginAt: new Date(), failedLoginCount: 0, lockedUntil: null }
+    });
+    await this.audit.write({
+      actorType: "ADMIN",
+      actorId: admin.id,
+      action: "ADMIN_LOGIN_SUCCEEDED",
+      entityType: "AdminUser",
+      entityId: admin.id
+    });
+
+    return { status: "ok" as const };
+  }
+
+  async beginTotpSetup(adminId: string) {
+    const admin = await this.prisma.adminUser.findUniqueOrThrow({
+      where: { id: adminId }
+    });
+
+    if (admin.totpConfirmed) {
+      throw new ConflictException({
+        code: "TOTP_ALREADY_CONFIGURED",
+        message: "Two-factor authentication is already configured."
+      });
+    }
+
+    const secret = admin.totpSecret ?? authenticator.generateSecret();
+    if (admin.totpSecret === null) {
+      await this.prisma.adminUser.update({
+        where: { id: adminId },
+        data: { totpSecret: secret }
+      });
+    }
+
+    return {
+      secret,
+      otpauthUrl: authenticator.keyuri(admin.email, this.env.totpIssuer, secret)
+    };
+  }
+
+  async confirmTotp(
+    adminId: string,
+    code: string,
+    res: Response,
+    oldSessionId?: string
+  ) {
+    const admin = await this.prisma.adminUser.findUniqueOrThrow({
+      where: { id: adminId }
+    });
+
+    if (admin.totpSecret === null || !authenticator.check(code, admin.totpSecret)) {
+      throw new UnauthorizedException({
+        code: "INVALID_TOTP",
+        message: "The authentication code is invalid."
+      });
+    }
+
+    await this.prisma.adminUser.update({
+      where: { id: adminId },
+      data: { totpConfirmed: true, lastLoginAt: new Date() }
+    });
+
+    await this.sessions.destroySession(oldSessionId, res);
+    await this.sessions.createSession(res, adminId, false);
+    await this.audit.write({
+      actorType: "ADMIN",
+      actorId: adminId,
+      action: "ADMIN_TOTP_ENABLED",
+      entityType: "AdminUser",
+      entityId: adminId
+    });
+
+    return { status: "ok" as const };
+  }
+}
+'@
+
+W "apps/api/src/auth/admin-session.guard.ts" @'
+import {
+  CanActivate,
+  ExecutionContext,
+  ForbiddenException,
+  Injectable,
+  UnauthorizedException
+} from "@nestjs/common";
+import type { Request } from "express";
+import { EnvService } from "../core/config/env.service";
+import { PrismaService } from "../core/prisma/prisma.service";
+import { SessionService } from "./session.service";
+
+@Injectable()
+export class AdminSessionGuard implements CanActivate {
+  constructor(
+    private readonly env: EnvService,
+    private readonly sessions: SessionService,
+    private readonly prisma: PrismaService
+  ) {}
+
+  async canActivate(context: ExecutionContext): Promise<boolean> {
+    const req = context.switchToHttp().getRequest<Request>();
+    const id = req.cookies?.[this.env.sessionCookieName] as string | undefined;
+
+    if (id === undefined) {
+      throw new UnauthorizedException({
+        code: "ADMIN_SESSION_REQUIRED",
+        message: "Administrator sign-in is required."
+      });
+    }
+
+    const session = await this.sessions.readSession(id);
+    if (session === null) {
+      throw new UnauthorizedException({
+        code: "ADMIN_SESSION_EXPIRED",
+        message: "Your session has expired."
+      });
+    }
+
+    const admin = await this.prisma.adminUser.findUnique({
+      where: { id: session.adminId },
+      select: { status: true }
+    });
+
+    if (admin === null || admin.status !== "ACTIVE") {
+      throw new ForbiddenException({
+        code: "ADMIN_DISABLED",
+        message: "This administrator account is disabled."
+      });
+    }
+
+    req.adminSession = session;
+    req.adminSessionId = id;
+    return true;
+  }
+}
+'@
+
+W "apps/api/src/auth/full-admin-session.guard.ts" @'
+import { CanActivate, ExecutionContext, ForbiddenException, Injectable } from "@nestjs/common";
+import type { Request } from "express";
+import { AdminSessionGuard } from "./admin-session.guard";
+
+@Injectable()
+export class FullAdminSessionGuard implements CanActivate {
+  constructor(private readonly base: AdminSessionGuard) {}
+
+  async canActivate(context: ExecutionContext): Promise<boolean> {
+    await this.base.canActivate(context);
+    const req = context.switchToHttp().getRequest<Request>();
+    if (req.adminSession?.setupOnly === true) {
+      throw new ForbiddenException({
+        code: "TOTP_SETUP_REQUIRED",
+        message: "Complete two-factor authentication setup first."
+      });
+    }
+    return true;
+  }
+}
+'@
+
+W "apps/api/src/auth/admin-auth.controller.ts" @'
+import { Body, Controller, Get, Post, Req, Res, UseGuards } from "@nestjs/common";
+import type { Request, Response } from "express";
+import { requestIp } from "../core/http/request-ip";
+import { parseWith } from "../core/validation/parse";
+import { AdminLoginBody, AdminVerify2faBody, AdminConfirm2faBody } from "@shopbns/types";
+import { AdminAuthService } from "./admin-auth.service";
+import { AdminSessionGuard } from "./admin-session.guard";
+import { FullAdminSessionGuard } from "./full-admin-session.guard";
+import { SessionService } from "./session.service";
+import { PrismaService } from "../core/prisma/prisma.service";
+
+@Controller("admin/auth")
+export class AdminAuthController {
+  constructor(
+    private readonly auth: AdminAuthService,
+    private readonly sessions: SessionService,
+    private readonly prisma: PrismaService
+  ) {}
+
+  @Post("login")
+  login(
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response
+  ) {
+    return this.auth.login(parseWith(AdminLoginBody, body), requestIp(req), res);
+  }
+
+  @Post("verify-2fa")
+  verify(@Body() body: unknown, @Res({ passthrough: true }) res: Response) {
+    return this.auth.verifyTotp(parseWith(AdminVerify2faBody, body), res);
+  }
+
+  @UseGuards(AdminSessionGuard)
+  @Post("totp/setup")
+  setup(@Req() req: Request) {
+    return this.auth.beginTotpSetup(req.adminSession!.adminId);
+  }
+
+  @UseGuards(AdminSessionGuard)
+  @Post("totp/confirm")
+  confirm(
+    @Body() body: unknown,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response
+  ) {
+    const input = parseWith(AdminConfirm2faBody, body);
+    return this.auth.confirmTotp(
+      req.adminSession!.adminId,
+      input.code,
+      res,
+      req.adminSessionId
+    );
+  }
+
+  @UseGuards(FullAdminSessionGuard)
+  @Get("me")
+  me(@Req() req: Request) {
+    return this.prisma.adminUser.findUniqueOrThrow({
+      where: { id: req.adminSession!.adminId },
+      select: { id: true, email: true, name: true, role: true, totpConfirmed: true }
+    });
+  }
+
+  @UseGuards(AdminSessionGuard)
+  @Post("logout")
+  async logout(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    await this.sessions.destroySession(req.adminSessionId, res);
+    return { status: "ok" };
+  }
+}
+'@
+
+W "apps/api/src/auth/auth.module.ts" @'
+import { Module } from "@nestjs/common";
+import { AdminAuthController } from "./admin-auth.controller";
+import { AdminAuthService } from "./admin-auth.service";
+import { AdminSessionGuard } from "./admin-session.guard";
+import { FullAdminSessionGuard } from "./full-admin-session.guard";
+import { LoginLimiterService } from "./login-limiter.service";
+import { SessionService } from "./session.service";
+
+@Module({
+  controllers: [AdminAuthController],
+  providers: [
+    AdminAuthService,
+    AdminSessionGuard,
+    FullAdminSessionGuard,
+    LoginLimiterService,
+    SessionService
+  ],
+  exports: [AdminSessionGuard, FullAdminSessionGuard, SessionService]
+})
+export class AuthModule {}
+'@
+
+W "apps/api/src/admins/admins.controller.ts" @'
+import { Controller, Get, UseGuards } from "@nestjs/common";
+import { FullAdminSessionGuard } from "../auth/full-admin-session.guard";
+
+@Controller("admin")
+@UseGuards(FullAdminSessionGuard)
+export class AdminsController {
+  @Get("dashboard")
+  dashboard() {
+    return {
+      phase: 1,
+      status: "foundation-ready",
+      cards: [
+        { key: "catalogue", label: "Catalogue", value: 0 },
+        { key: "orders", label: "Orders", value: 0 },
+        { key: "customers", label: "Customers", value: 0 },
+        { key: "lowStock", label: "Low stock", value: 0 }
+      ]
+    };
+  }
+}
+'@
+
+W "apps/api/src/admins/admins.module.ts" @'
+import { Module } from "@nestjs/common";
+import { AuthModule } from "../auth/auth.module";
+import { AdminsController } from "./admins.controller";
+
+@Module({ imports: [AuthModule], controllers: [AdminsController] })
+export class AdminsModule {}
+'@
+
+# ---------- apps/api : tests ----------
+Step "Write API test suite"
+
+W "apps/api/test/setup.ts" @'
+import * as dotenv from "dotenv";
+import * as path from "path";
+
+dotenv.config({ path: path.resolve(__dirname, "..", ".env") });
+
+process.env.NODE_ENV = "test";
+process.env.LOG_LEVEL = "error";
+process.env.PORT = "4099";
+process.env.REDIS_URL = (process.env.REDIS_URL ?? "redis://localhost:6379") + "/15";
+process.env.SESSION_COOKIE_NAME = "bns_test_sid";
+process.env.COOKIE_SECURE = "false";
+process.env.COOKIE_SAMESITE = "lax";
+process.env.ADMIN_LOGIN_MAX_PER_15MIN = "5";
+process.env.ADMIN_LOGIN_LOCK_SECONDS = "900";
+'@
+
+W "apps/api/test/test-app.ts" @'
+import { Test } from "@nestjs/testing";
+import type { INestApplication } from "@nestjs/common";
+import { AppModule } from "../src/app.module";
+import { configureApp } from "../src/core/bootstrap/configure-app";
+
+export async function createTestApp(): Promise<INestApplication> {
+  const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
+  const app = moduleRef.createNestApplication();
+  await configureApp(app);
+  await app.init();
+  return app;
+}
+'@
+
+W "apps/api/test/foundation.e2e-spec.ts" @'
+import type { INestApplication } from "@nestjs/common";
+import request from "supertest";
+import { createTestApp } from "./test-app";
+
+describe("Phase 1 foundation", () => {
+  let app: INestApplication;
+
+  beforeAll(async () => {
+    app = await createTestApp();
+  });
+
+  afterAll(async () => {
+    await app.close();
+  });
+
+  it("serves health with a request id", async () => {
+    const res = await request(app.getHttpServer()).get("/v1/health").expect(200);
+    expect(res.body.status).toBe("ok");
+    expect(res.headers["x-request-id"]).toBeTruthy();
+  });
+
+  it("preserves a supplied request id", async () => {
+    const res = await request(app.getHttpServer())
+      .get("/v1/health")
+      .set("x-request-id", "trace-abc-123")
+      .expect(200);
+    expect(res.headers["x-request-id"]).toBe("trace-abc-123");
+  });
+
+  it("reports postgres and redis ready", async () => {
+    const res = await request(app.getHttpServer()).get("/v1/ready").expect(200);
+    expect(res.body).toEqual({
+      status: "ready",
+      checks: { postgres: "up", redis: "up" }
+    });
+  });
+
+  it("returns a uniform error envelope with no stack trace", async () => {
+    const res = await request(app.getHttpServer()).get("/v1/does-not-exist").expect(404);
+    expect(res.body.code).toBe("NOT_FOUND");
+    expect(res.body.requestId).toBeTruthy();
+    expect(res.body.stack).toBeUndefined();
+  });
+
+  it("sets security headers", async () => {
+    const res = await request(app.getHttpServer()).get("/v1/health").expect(200);
+    expect(res.headers["x-content-type-options"]).toBe("nosniff");
+    expect(res.headers["x-frame-options"]).toBeDefined();
+    expect(res.headers["x-powered-by"]).toBeUndefined();
+  });
+
+  it("allows the ERP origin through CORS", async () => {
+    const res = await request(app.getHttpServer())
+      .options("/v1/health")
+      .set("Origin", "http://localhost:5173")
+      .set("Access-Control-Request-Method", "GET");
+    expect(res.headers["access-control-allow-origin"]).toBe("http://localhost:5173");
+  });
+
+  it("does not globally throttle concurrent public traffic", async () => {
+    const results = await Promise.all(
+      Array.from({ length: 200 }, () => request(app.getHttpServer()).get("/v1/health"))
+    );
+    expect(results.every((r) => r.status === 200)).toBe(true);
+  });
+
+  it("requires a session for protected admin routes", async () => {
+    const res = await request(app.getHttpServer()).get("/v1/admin/dashboard").expect(401);
+    expect(res.body.code).toBe("ADMIN_SESSION_REQUIRED");
+  });
+});
+'@
+
+W "apps/api/test/admin-auth.e2e-spec.ts" @'
+import type { INestApplication } from "@nestjs/common";
+import request from "supertest";
+import * as argon2 from "argon2";
+import { authenticator } from "otplib";
+import Redis from "ioredis";
+import { PrismaClient, AdminRole, AdminStatus } from "@prisma/client";
+import { createTestApp } from "./test-app";
+
+describe("Admin authentication", () => {
+  let app: INestApplication;
+  const prisma = new PrismaClient();
+  const redis = new Redis(process.env.REDIS_URL!);
+  const email = "auth-test@shopbns.local";
+  const password = "Strong-Test-Password-123";
+
+  beforeAll(async () => {
+    await redis.flushdb();
+    await prisma.auditLog.deleteMany();
+    await prisma.adminUser.deleteMany({ where: { email: { contains: "-test@shopbns.local" } } });
+    await prisma.adminUser.create({
+      data: {
+        email,
+        name: "Auth Test",
+        role: AdminRole.OWNER,
+        status: AdminStatus.ACTIVE,
+        passwordHash: await argon2.hash(password)
+      }
+    });
+    app = await createTestApp();
+  });
+
+  afterAll(async () => {
+    await app.close();
+    await prisma.$disconnect();
+    await redis.quit();
+  });
+
+  it("rejects unknown fields in the request body", async () => {
+    const res = await request(app.getHttpServer())
+      .post("/v1/admin/auth/login")
+      .send({ email, password, role: "OWNER" })
+      .expect(400);
+    expect(res.body.code).toBe("VALIDATION_ERROR");
+  });
+
+  it("gives a generic message for a wrong password", async () => {
+    const res = await request(app.getHttpServer())
+      .post("/v1/admin/auth/login")
+      .send({ email, password: "not-the-password" })
+      .expect(401);
+    expect(res.body.code).toBe("INVALID_CREDENTIALS");
+    expect(res.body.message).toBe("Email or password is incorrect.");
+  });
+
+  it("gives the same message for an unknown email", async () => {
+    const res = await request(app.getHttpServer())
+      .post("/v1/admin/auth/login")
+      .send({ email: "nobody@shopbns.local", password: "whatever" })
+      .expect(401);
+    expect(res.body.message).toBe("Email or password is incorrect.");
+  });
+
+  it("forces TOTP enrolment on first login and then grants full access", async () => {
+    const agent = request.agent(app.getHttpServer());
+
+    const login = await agent.post("/v1/admin/auth/login").send({ email, password });
+    expect(login.body.status).toBe("totp_setup_required");
+
+    await agent.get("/v1/admin/dashboard").expect(403);
+
+    const setup = await agent.post("/v1/admin/auth/totp/setup");
+    expect(setup.body.secret).toBeTruthy();
+    expect(setup.body.otpauthUrl).toContain("otpauth://totp/");
+
+    await agent
+      .post("/v1/admin/auth/totp/confirm")
+      .send({ code: authenticator.generate(setup.body.secret) })
+      .expect(201);
+
+    const me = await agent.get("/v1/admin/auth/me").expect(200);
+    expect(me.body.email).toBe(email);
+    expect(me.body.totpConfirmed).toBe(true);
+    expect(me.body.passwordHash).toBeUndefined();
+    expect(me.body.totpSecret).toBeUndefined();
+
+    await agent.get("/v1/admin/dashboard").expect(200);
+    await agent.post("/v1/admin/auth/logout").expect(201);
+    await agent.get("/v1/admin/auth/me").expect(401);
+  });
+
+  it("requires password plus TOTP on later logins", async () => {
+    const admin = await prisma.adminUser.findUniqueOrThrow({ where: { email } });
+    const agent = request.agent(app.getHttpServer());
+
+    const login = await agent.post("/v1/admin/auth/login").send({ email, password });
+    expect(login.body.status).toBe("totp_required");
+    expect(login.body.challengeToken).toBeTruthy();
+
+    await agent
+      .post("/v1/admin/auth/verify-2fa")
+      .send({ challengeToken: login.body.challengeToken, code: "000000" })
+      .expect(401);
+
+    const second = await agent.post("/v1/admin/auth/login").send({ email, password });
+    await agent
+      .post("/v1/admin/auth/verify-2fa")
+      .send({
+        challengeToken: second.body.challengeToken,
+        code: authenticator.generate(admin.totpSecret!)
+      })
+      .expect(201);
+
+    await agent.get("/v1/admin/dashboard").expect(200);
+  });
+
+  it("consumes a challenge token only once", async () => {
+    const admin = await prisma.adminUser.findUniqueOrThrow({ where: { email } });
+    const login = await request(app.getHttpServer())
+      .post("/v1/admin/auth/login")
+      .send({ email, password });
+
+    const payload = {
+      challengeToken: login.body.challengeToken,
+      code: authenticator.generate(admin.totpSecret!)
+    };
+
+    await request(app.getHttpServer())
+      .post("/v1/admin/auth/verify-2fa")
+      .send(payload)
+      .expect(201);
+
+    await request(app.getHttpServer())
+      .post("/v1/admin/auth/verify-2fa")
+      .send(payload)
+      .expect(401);
+  });
+
+  it("rejects a forged session cookie", async () => {
+    await request(app.getHttpServer())
+      .get("/v1/admin/dashboard")
+      .set("Cookie", `${process.env.SESSION_COOKIE_NAME}=completely-made-up-value`)
+      .expect(401);
+  });
+
+  it("blocks brute force per identity without blocking other users", async () => {
+    const victim = "bruteforce-test@shopbns.local";
+
+    for (let i = 0; i < 5; i += 1) {
+      await request(app.getHttpServer())
+        .post("/v1/admin/auth/login")
+        .set("x-forwarded-for", `10.20.0.${i + 1}`)
+        .send({ email: victim, password: "wrong" })
+        .expect(401);
+    }
+
+    const blocked = await request(app.getHttpServer())
+      .post("/v1/admin/auth/login")
+      .set("x-forwarded-for", "10.20.0.200")
+      .send({ email: victim, password: "wrong" })
+      .expect(429);
+    expect(blocked.body.code).toBe("LOGIN_TEMPORARILY_BLOCKED");
+
+    await request(app.getHttpServer()).get("/v1/health").expect(200);
+
+    const other = await request(app.getHttpServer())
+      .post("/v1/admin/auth/login")
+      .set("x-forwarded-for", "10.30.0.1")
+      .send({ email, password: "wrong" });
+    expect(other.status).toBe(401);
+  });
+
+  it("writes an audit record for login success and failure", async () => {
+    const failures = await prisma.auditLog.count({ where: { action: "ADMIN_LOGIN_FAILED" } });
+    const successes = await prisma.auditLog.count({ where: { action: "ADMIN_LOGIN_SUCCEEDED" } });
+    expect(failures).toBeGreaterThan(0);
+    expect(successes).toBeGreaterThan(0);
+  });
+
+  it("handles ten simultaneous logins without cross-contaminating sessions", async () => {
+    const admin = await prisma.adminUser.findUniqueOrThrow({ where: { email } });
+    const results = await Promise.all(
+      Array.from({ length: 10 }, async () => {
+        const agent = request.agent(app.getHttpServer());
+        const login = await agent.post("/v1/admin/auth/login").send({ email, password });
+        if (login.body.status !== "totp_required") return false;
+        const verify = await agent.post("/v1/admin/auth/verify-2fa").send({
+          challengeToken: login.body.challengeToken,
+          code: authenticator.generate(admin.totpSecret!)
+        });
+        if (verify.status !== 201) return false;
+        const me = await agent.get("/v1/admin/auth/me");
+        return me.status === 200 && me.body.email === email;
+      })
+    );
+    expect(results.every(Boolean)).toBe(true);
+  });
+});
+'@
+
+# ---------- apps/erp ----------
+Step "Write ERP application"
+
+W "apps/erp/package.json" @'
+{
+  "name": "@shopbns/erp",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 5173",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 5173",
+    "lint": "eslint src",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "clean": "rimraf dist"
+  }
+}
+'@
+
+W "apps/erp/tsconfig.json" @'
+{
+  "extends": "@shopbns/config/tsconfig/react.json",
+  "compilerOptions": { "types": ["vite/client", "vitest/globals", "@testing-library/jest-dom"] },
+  "include": ["src", "vite.config.ts"]
+}
+'@
+
+W "apps/erp/vite.config.ts" @'
+/// <reference types="vitest" />
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+
+export default defineConfig({
+  plugins: [react()],
+  server: { port: 5173 },
+  build: { target: "es2022", sourcemap: false },
+  test: { environment: "jsdom", globals: true, setupFiles: "./src/test/setup.ts", css: true }
+});
+'@
+
+W "apps/erp/index.html" @'
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex,nofollow" />
+    <title>ShopWithBNS ERP</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+'@
+
+W "apps/erp/postcss.config.cjs" @'
+module.exports = { plugins: { tailwindcss: {}, autoprefixer: {} } };
+'@
+
+W "apps/erp/tailwind.config.cjs" @'
+const preset = require("../../packages/config/tailwind/preset.cjs");
+module.exports = { presets: [preset], content: ["./index.html", "./src/**/*.{ts,tsx}"] };
+'@
+
+W "apps/erp/eslint.config.mjs" @'
+import tsParser from "@typescript-eslint/parser";
+import tsPlugin from "@typescript-eslint/eslint-plugin";
+
+export default [
+  { ignores: ["dist/**", "node_modules/**"] },
+  {
+    files: ["src/**/*.{ts,tsx}"],
+    languageOptions: {
+      parser: tsParser,
+      parserOptions: { ecmaVersion: 2022, sourceType: "module", ecmaFeatures: { jsx: true } }
+    },
+    plugins: { "@typescript-eslint": tsPlugin },
+    rules: {
+      ...tsPlugin.configs.recommended.rules,
+      "@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_" }]
+    }
+  }
+];
+'@
+
+W "apps/erp/.env.example" @'
+VITE_API_URL=http://localhost:4000/v1
+'@
+
+W "apps/erp/.env" @'
+VITE_API_URL=http://localhost:4000/v1
+'@
+
+W "apps/erp/src/env.ts" @'
+const url = import.meta.env.VITE_API_URL;
+if (typeof url !== "string" || url.length === 0) {
+  throw new Error("VITE_API_URL is missing. Copy .env.example to .env.");
+}
+export const API_URL = url;
+'@
+
+W "apps/erp/src/lib/api.ts" @'
+import { API_URL } from "../env";
+
+export interface ApiFailure {
+  code: string;
+  message: string;
+  field?: string;
+  requestId?: string;
+}
+
+export class ApiError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly data: ApiFailure
+  ) {
+    super(data.message);
+  }
+}
+
+export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(`${API_URL}${path}`, {
+    ...init,
+    credentials: "include",
+    headers: { "Content-Type": "application/json", ...init.headers }
+  });
+
+  const body = (await res.json().catch(() => null)) as unknown;
+
+  if (!res.ok) {
+    const fail = (body ?? {}) as ApiFailure;
+    throw new ApiError(res.status, {
+      code: fail.code ?? "REQUEST_FAILED",
+      message: fail.message ?? "The request could not be completed.",
+      requestId: fail.requestId
+    });
+  }
+
+  return body as T;
+}
+'@
+
+W "apps/erp/src/auth/AuthContext.tsx" @'
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode
+} from "react";
+import { api } from "../lib/api";
+
+export interface Admin {
+  id: string;
+  email: string;
+  name: string;
+  role: "OWNER" | "STAFF";
+  totpConfirmed: boolean;
+}
+
+interface AuthValue {
+  admin: Admin | null;
+  loading: boolean;
+  refresh: () => Promise<void>;
+  logout: () => Promise<void>;
+}
+
+const AuthContext = createContext<AuthValue | null>(null);
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [admin, setAdmin] = useState<Admin | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const refresh = useCallback(async () => {
+    setLoading(true);
+    try {
+      setAdmin(await api<Admin>("/admin/auth/me"));
+    } catch {
+      setAdmin(null);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const logout = useCallback(async () => {
+    try {
+      await api("/admin/auth/logout", { method: "POST" });
+    } finally {
+      setAdmin(null);
+    }
+  }, []);
+
+  const value = useMemo(
+    () => ({ admin, loading, refresh, logout }),
+    [admin, loading, refresh, logout]
+  );
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+}
+
+export function useAuth(): AuthValue {
+  const ctx = useContext(AuthContext);
+  if (ctx === null) throw new Error("useAuth must be used inside AuthProvider");
+  return ctx;
+}
+'@
+
+W "apps/erp/src/components/Button.tsx" @'
+import type { ButtonHTMLAttributes } from "react";
+import { clsx } from "clsx";
+
+export function Button({
+  className,
+  children,
+  ...props
+}: ButtonHTMLAttributes<HTMLButtonElement>) {
+  return (
+    <button
+      className={clsx(
+        "min-h-11 rounded-md bg-green-600 px-5 font-semibold text-white transition-colors",
+        "hover:bg-green-500 focus-visible:outline focus-visible:outline-2",
+        "focus-visible:outline-offset-2 focus-visible:outline-green-600",
+        "disabled:cursor-not-allowed disabled:bg-green-200",
+        className
+      )}
+      {...props}
+    >
+      {children}
+    </button>
+  );
+}
+'@
+
+W "apps/erp/src/components/Field.tsx" @'
+import type { InputHTMLAttributes } from "react";
+
+interface FieldProps extends InputHTMLAttributes<HTMLInputElement> {
+  label: string;
+  error?: string;
+}
+
+export function Field({ label, error, id, name, ...props }: FieldProps) {
+  const inputId = id ?? name;
+  const errorId = `${inputId}-error`;
+  return (
+    <label className="block text-sm font-medium text-ink-700" htmlFor={inputId}>
+      <span>{label}</span>
+      <input
+        id={inputId}
+        name={name}
+        aria-invalid={error !== undefined}
+        aria-describedby={error !== undefined ? errorId : undefined}
+        className="mt-2 min-h-11 w-full rounded-sm border border-brand-sand bg-white px-3 text-ink-800 outline-none focus:border-green-600 focus:ring-2 focus:ring-green-100"
+        {...props}
+      />
+      {error !== undefined ? (
+        <span id={errorId} role="alert" className="mt-1 block text-sm text-red-700">
+          {error}
+        </span>
+      ) : null}
+    </label>
+  );
+}
+'@
+
+W "apps/erp/src/routes/LoginPage.tsx" @'
+import { useState, type FormEvent } from "react";
+import { useNavigate } from "react-router-dom";
+import { Field } from "../components/Field";
+import { Button } from "../components/Button";
+import { api, ApiError } from "../lib/api";
+import { useAuth } from "../auth/AuthContext";
+
+type LoginResult =
+  | { status: "totp_setup_required" }
+  | { status: "totp_required"; challengeToken: string };
+
+export function LoginPage() {
+  const navigate = useNavigate();
+  const { refresh } = useAuth();
+  const [email, setEmail] = useState("owner@shopbns.local");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (pending) return;
+    setPending(true);
+    setError("");
+    try {
+      const result = await api<LoginResult>("/admin/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ email, password })
+      });
+      if (result.status === "totp_setup_required") {
+        await refresh();
+        navigate("/setup-2fa");
+      } else {
+        sessionStorage.setItem("bns_challenge", result.challengeToken);
+        navigate("/verify-2fa");
+      }
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.data.message : "Unable to sign in.");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <main className="grid min-h-screen place-items-center bg-brand-cream p-4">
+      <section className="w-full max-w-md rounded-lg border border-brand-sand bg-white p-8 shadow-sm">
+        <p className="text-xs font-semibold uppercase tracking-widest text-green-600">
+          Bhatia Novelty Store
+        </p>
+        <h1 className="mt-2 font-display text-4xl font-semibold text-ink-800">ERP sign in</h1>
+        <p className="mt-2 text-sm text-ink-500">
+          Access is protected by password and two-factor authentication.
+        </p>
+        <form className="mt-7 space-y-5" onSubmit={submit}>
+          <Field
+            label="Email"
+            name="email"
+            type="email"
+            autoComplete="username"
+            required
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+          />
+          <Field
+            label="Password"
+            name="password"
+            type="password"
+            autoComplete="current-password"
+            required
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+          {error !== "" ? (
+            <p role="alert" className="rounded-sm bg-red-50 p-3 text-sm text-red-800">
+              {error}
+            </p>
+          ) : null}
+          <Button className="w-full" type="submit" disabled={pending}>
+            {pending ? "Signing in" : "Sign in"}
+          </Button>
+        </form>
+      </section>
+    </main>
+  );
+}
+'@
+
+W "apps/erp/src/routes/SetupTotpPage.tsx" @'
+import { useEffect, useState, type FormEvent } from "react";
+import { QRCodeSVG } from "qrcode.react";
+import { useNavigate } from "react-router-dom";
+import { api, ApiError } from "../lib/api";
+import { Field } from "../components/Field";
+import { Button } from "../components/Button";
+import { useAuth } from "../auth/AuthContext";
+
+interface Setup {
+  secret: string;
+  otpauthUrl: string;
+}
+
+export function SetupTotpPage() {
+  const navigate = useNavigate();
+  const { refresh } = useAuth();
+  const [setup, setSetup] = useState<Setup | null>(null);
+  const [code, setCode] = useState("");
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+
+  useEffect(() => {
+    api<Setup>("/admin/auth/totp/setup", { method: "POST" })
+      .then(setSetup)
+      .catch(() => navigate("/login", { replace: true }));
+  }, [navigate]);
+
+  async function confirm(event: FormEvent) {
+    event.preventDefault();
+    if (pending) return;
+    setPending(true);
+    setError("");
+    try {
+      await api("/admin/auth/totp/confirm", {
+        method: "POST",
+        body: JSON.stringify({ code })
+      });
+      await refresh();
+      navigate("/", { replace: true });
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.data.message : "Could not confirm the code.");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  if (setup === null) {
+    return <main className="p-8">Preparing two-factor setup</main>;
+  }
+
+  return (
+    <main className="grid min-h-screen place-items-center bg-brand-cream p-4">
+      <section className="w-full max-w-lg rounded-lg border border-brand-sand bg-white p-8">
+        <h1 className="font-display text-3xl font-semibold text-ink-800">
+          Set up two-factor authentication
+        </h1>
+        <ol className="mt-4 list-decimal space-y-2 pl-5 text-sm text-ink-700">
+          <li>Open your authenticator app.</li>
+          <li>Scan this QR code, or type the key below.</li>
+          <li>Enter the current six digit code.</li>
+        </ol>
+        <div className="my-6 flex justify-center rounded-md bg-brand-cream p-5">
+          <QRCodeSVG value={setup.otpauthUrl} size={190} />
+        </div>
+        <p className="break-all rounded-sm bg-ink-100 p-3 font-mono text-xs">{setup.secret}</p>
+        <form className="mt-5 space-y-4" onSubmit={confirm}>
+          <Field
+            label="Six digit code"
+            name="code"
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            maxLength={6}
+            required
+            value={code}
+            onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))}
+          />
+          {error !== "" ? (
+            <p role="alert" className="text-sm text-red-700">
+              {error}
+            </p>
+          ) : null}
+          <Button className="w-full" disabled={pending || code.length !== 6}>
+            {pending ? "Confirming" : "Confirm and continue"}
+          </Button>
+        </form>
+      </section>
+    </main>
+  );
+}
+'@
+
+W "apps/erp/src/routes/VerifyTotpPage.tsx" @'
+import { useState, type FormEvent } from "react";
+import { useNavigate } from "react-router-dom";
+import { api, ApiError } from "../lib/api";
+import { Button } from "../components/Button";
+import { Field } from "../components/Field";
+import { useAuth } from "../auth/AuthContext";
+
+export function VerifyTotpPage() {
+  const navigate = useNavigate();
+  const { refresh } = useAuth();
+  const [code, setCode] = useState("");
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (pending) return;
+
+    const challengeToken = sessionStorage.getItem("bns_challenge");
+    if (challengeToken === null) {
+      navigate("/login", { replace: true });
+      return;
+    }
+
+    setPending(true);
+    setError("");
+    try {
+      await api("/admin/auth/verify-2fa", {
+        method: "POST",
+        body: JSON.stringify({ challengeToken, code })
+      });
+      sessionStorage.removeItem("bns_challenge");
+      await refresh();
+      navigate("/", { replace: true });
+    } catch (caught) {
+      setError(caught instanceof ApiError ? caught.data.message : "Unable to verify the code.");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <main className="grid min-h-screen place-items-center bg-brand-cream p-4">
+      <section className="w-full max-w-md rounded-lg border border-brand-sand bg-white p-8">
+        <h1 className="font-display text-3xl font-semibold text-ink-800">
+          Enter authentication code
+        </h1>
+        <form className="mt-6 space-y-5" onSubmit={submit}>
+          <Field
+            label="Six digit code"
+            name="code"
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            maxLength={6}
+            required
+            value={code}
+            onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))}
+          />
+          {error !== "" ? (
+            <p role="alert" className="text-sm text-red-700">
+              {error}
+            </p>
+          ) : null}
+          <Button className="w-full" disabled={pending || code.length !== 6}>
+            {pending ? "Verifying" : "Verify"}
+          </Button>
+        </form>
+      </section>
+    </main>
+  );
+}
+'@
+
+W "apps/erp/src/layouts/ErpLayout.tsx" @'
+import { Navigate, NavLink, Outlet } from "react-router-dom";
+import { useAuth } from "../auth/AuthContext";
+import { Button } from "../components/Button";
+
+const NAV = [
+  { to: "/", label: "Dashboard" },
+  { to: "/catalogue", label: "Catalogue" },
+  { to: "/inventory", label: "Inventory" },
+  { to: "/orders", label: "Orders" },
+  { to: "/customers", label: "Customers" },
+  { to: "/settings", label: "Settings" }
+];
+
+export function ErpLayout() {
+  const { admin, loading, logout } = useAuth();
+
+  if (loading) return <main className="p-8">Checking secure session</main>;
+  if (admin === null) return <Navigate to="/login" replace />;
+  if (!admin.totpConfirmed) return <Navigate to="/setup-2fa" replace />;
+
+  return (
+    <div className="min-h-screen bg-brand-cream md:grid md:grid-cols-[240px_1fr]">
+      <aside className="bg-green-800 p-5 text-brand-cream">
+        <p className="font-display text-2xl font-semibold">ShopWithBNS</p>
+        <p className="text-xs text-green-200">ERP administration</p>
+        <nav className="mt-8 space-y-1" aria-label="ERP sections">
+          {NAV.map((item) => (
+            <NavLink
+              key={item.to}
+              to={item.to}
+              end={item.to === "/"}
+              className={({ isActive }) =>
+                `flex min-h-11 items-center gap-3 rounded-md px-3 text-sm ${
+                  isActive ? "bg-green-600 text-white" : "text-green-100 hover:bg-green-700"
+                }`
+              }
+            >
+              {item.label}
+            </NavLink>
+          ))}
+        </nav>
+      </aside>
+      <div>
+        <header className="flex min-h-16 items-center justify-between border-b border-brand-sand bg-white px-6">
+          <div>
+            <p className="font-semibold text-ink-800">{admin.name}</p>
+            <p className="text-xs text-ink-500">{admin.role}</p>
+          </div>
+          <Button
+            className="min-h-9 bg-transparent px-3 text-green-700 ring-1 ring-green-600 hover:bg-green-50"
+            onClick={() => void logout()}
+          >
+            Sign out
+          </Button>
+        </header>
+        <main className="p-6">
+          <Outlet />
+        </main>
+      </div>
+    </div>
+  );
+}
+'@
+
+W "apps/erp/src/routes/DashboardPage.tsx" @'
+import { useQuery } from "@tanstack/react-query";
+import { api } from "../lib/api";
+
+interface Dashboard {
+  phase: number;
+  status: string;
+  cards: Array<{ key: string; label: string; value: number }>;
+}
+
+export function DashboardPage() {
+  const query = useQuery({
+    queryKey: ["dashboard"],
+    queryFn: () => api<Dashboard>("/admin/dashboard")
+  });
+
+  return (
+    <>
+      <p className="text-xs font-semibold uppercase tracking-widest text-green-600">Phase 1</p>
+      <h1 className="font-display text-4xl font-semibold text-ink-800">Foundation dashboard</h1>
+      <p className="mt-2 max-w-2xl text-ink-600">
+        The secure ERP shell is working. Catalogue and business modules arrive in Phase 2.
+      </p>
+      {query.isLoading ? <p className="mt-8">Loading</p> : null}
+      {query.isError ? (
+        <p role="alert" className="mt-8 text-red-700">
+          Dashboard data could not be loaded.
+        </p>
+      ) : null}
+      <div className="mt-8 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        {query.data?.cards.map((card) => (
+          <article key={card.key} className="rounded-md border border-brand-sand bg-white p-5">
+            <p className="text-sm text-ink-500">{card.label}</p>
+            <p className="mt-2 text-3xl font-bold text-ink-800">{card.value}</p>
+          </article>
+        ))}
+      </div>
+    </>
+  );
+}
+'@
+
+W "apps/erp/src/routes/PlaceholderPage.tsx" @'
+import { useLocation } from "react-router-dom";
+
+export function PlaceholderPage() {
+  const location = useLocation();
+  const name = location.pathname.slice(1).replace(/-/g, " ");
+  return (
+    <>
+      <h1 className="font-display text-4xl font-semibold capitalize text-ink-800">{name}</h1>
+      <p className="mt-3 text-ink-600">
+        This module is reserved in the Phase 1 structure and is built in a later phase.
+      </p>
+    </>
+  );
+}
+'@
+
+W "apps/erp/src/App.tsx" @'
+import { Navigate, Route, Routes } from "react-router-dom";
+import { ErpLayout } from "./layouts/ErpLayout";
+import { DashboardPage } from "./routes/DashboardPage";
+import { LoginPage } from "./routes/LoginPage";
+import { PlaceholderPage } from "./routes/PlaceholderPage";
+import { SetupTotpPage } from "./routes/SetupTotpPage";
+import { VerifyTotpPage } from "./routes/VerifyTotpPage";
+
+export function App() {
+  return (
+    <Routes>
+      <Route path="/login" element={<LoginPage />} />
+      <Route path="/setup-2fa" element={<SetupTotpPage />} />
+      <Route path="/verify-2fa" element={<VerifyTotpPage />} />
+      <Route element={<ErpLayout />}>
+        <Route index element={<DashboardPage />} />
+        <Route path="catalogue" element={<PlaceholderPage />} />
+        <Route path="inventory" element={<PlaceholderPage />} />
+        <Route path="orders" element={<PlaceholderPage />} />
+        <Route path="customers" element={<PlaceholderPage />} />
+        <Route path="settings" element={<PlaceholderPage />} />
+      </Route>
+      <Route path="*" element={<Navigate to="/" replace />} />
+    </Routes>
+  );
+}
+'@
+
+W "apps/erp/src/main.tsx" @'
+import React from "react";
+import ReactDOM from "react-dom/client";
+import { BrowserRouter } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { App } from "./App";
+import { AuthProvider } from "./auth/AuthContext";
+import "./styles.css";
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: { retry: 1, staleTime: 30000, refetchOnWindowFocus: false }
+  }
+});
+
+ReactDOM.createRoot(document.getElementById("root")!).render(
+  <React.StrictMode>
+    <QueryClientProvider client={queryClient}>
+      <BrowserRouter>
+        <AuthProvider>
+          <App />
+        </AuthProvider>
+      </BrowserRouter>
+    </QueryClientProvider>
+  </React.StrictMode>
+);
+'@
+
+W "apps/erp/src/styles.css" @'
+@import url("https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600;700&family=Montserrat:wght@400;500;600;700&display=swap");
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  font-family: Montserrat, "Segoe UI", sans-serif;
+  color: #3f3a2b;
+  background: #f3f2ed;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-width: 360px;
+}
+
+button,
+input {
+  font: inherit;
+}
+'@
+
+W "apps/erp/src/test/setup.ts" @'
+import "@testing-library/jest-dom/vitest";
+'@
+
+W "apps/erp/src/components/Button.test.tsx" @'
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { Button } from "./Button";
+
+describe("Button", () => {
+  it("fires one action per click", async () => {
+    const user = userEvent.setup();
+    const action = vi.fn();
+    render(<Button onClick={action}>Save</Button>);
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+
+  it("does nothing while disabled", async () => {
+    const user = userEvent.setup();
+    const action = vi.fn();
+    render(
+      <Button disabled onClick={action}>
+        Saving
+      </Button>
+    );
+    await user.click(screen.getByRole("button", { name: "Saving" }));
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it("ignores rapid repeat clicks once disabled", async () => {
+    const user = userEvent.setup();
+    const action = vi.fn();
+    const { rerender } = render(<Button onClick={action}>Pay</Button>);
+    await user.click(screen.getByRole("button", { name: "Pay" }));
+    rerender(
+      <Button disabled onClick={action}>
+        Pay
+      </Button>
+    );
+    await user.click(screen.getByRole("button", { name: "Pay" }));
+    await user.click(screen.getByRole("button", { name: "Pay" }));
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+});
+'@
+
+# ---------- apps/store ----------
+Step "Write storefront application"
+
+W "apps/store/package.json" @'
+{
+  "name": "@shopbns/store",
+  "version": "0.0.1",
+  "private": true,
+  "scripts": {
+    "dev": "next dev --port 3000",
+    "build": "next build",
+    "start": "next start --port 3000",
+    "lint": "eslint src",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --passWithNoTests",
+    "clean": "rimraf .next"
+  }
+}
+'@
+
+W "apps/store/tsconfig.json" @'
+{
+  "extends": "@shopbns/config/tsconfig/react.json",
+  "compilerOptions": { "plugins": [{ "name": "next" }], "types": ["node", "react"] },
+  "include": ["next-env.d.ts", ".next/types/**/*.ts", "src/**/*.ts", "src/**/*.tsx"]
+}
+'@
+
+W "apps/store/next-env.d.ts" @'
+/// <reference types="next" />
+/// <reference types="next/image-types/global" />
+'@
+
+W "apps/store/next.config.mjs" @'
+/** @type {import("next").NextConfig} */
+const config = {
+  reactStrictMode: true,
+  poweredByHeader: false,
+  async headers() {
+    return [
+      {
+        source: "/(.*)",
+        headers: [
+          { key: "X-Content-Type-Options", value: "nosniff" },
+          { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+          { key: "X-Frame-Options", value: "DENY" },
+          { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=()" }
+        ]
+      }
+    ];
+  }
+};
+
+export default config;
+'@
+
+W "apps/store/postcss.config.cjs" @'
+module.exports = { plugins: { tailwindcss: {}, autoprefixer: {} } };
+'@
+
+W "apps/store/tailwind.config.cjs" @'
+const preset = require("../../packages/config/tailwind/preset.cjs");
+module.exports = { presets: [preset], content: ["./src/**/*.{ts,tsx}"] };
+'@
+
+W "apps/store/eslint.config.mjs" @'
+import tsParser from "@typescript-eslint/parser";
+import tsPlugin from "@typescript-eslint/eslint-plugin";
+
+export default [
+  { ignores: [".next/**", "node_modules/**"] },
+  {
+    files: ["src/**/*.{ts,tsx}"],
+    languageOptions: {
+      parser: tsParser,
+      parserOptions: { ecmaVersion: 2022, sourceType: "module", ecmaFeatures: { jsx: true } }
+    },
+    plugins: { "@typescript-eslint": tsPlugin },
+    rules: {
+      ...tsPlugin.configs.recommended.rules,
+      "@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_" }]
+    }
+  }
+];
+'@
+
+W "apps/store/.env.example" @'
+NEXT_PUBLIC_API_URL=http://localhost:4000/v1
+INTERNAL_API_URL=http://localhost:4000/v1
+'@
+
+W "apps/store/.env.local" @'
+NEXT_PUBLIC_API_URL=http://localhost:4000/v1
+INTERNAL_API_URL=http://localhost:4000/v1
+'@
+
+W "apps/store/src/app/globals.css" @'
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  min-width: 360px;
+  background: #f3f2ed;
+}
+
+body {
+  margin: 0;
+  color: #3f3a2b;
+}
+
+:focus-visible {
+  outline: 2px solid #2d6c4e;
+  outline-offset: 2px;
+}
+'@
+
+W "apps/store/src/app/layout.tsx" @'
+import type { Metadata } from "next";
+import { Cormorant_Garamond, Montserrat } from "next/font/google";
+import "./globals.css";
+
+const display = Cormorant_Garamond({
+  subsets: ["latin"],
+  weight: ["500", "600", "700"],
+  variable: "--font-display",
+  display: "swap"
+});
+
+const body = Montserrat({
+  subsets: ["latin"],
+  weight: ["400", "500", "600", "700"],
+  variable: "--font-body",
+  display: "swap"
+});
+
+export const metadata: Metadata = {
+  title: { default: "ShopWithBNS", template: "%s | ShopWithBNS" },
+  description: "Bhatia Novelty Store, Nathdwara. Storefront foundation.",
+  robots: { index: false, follow: false }
+};
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en" className={`${display.variable} ${body.variable}`}>
+      <body style={{ fontFamily: "var(--font-body)" }}>{children}</body>
+    </html>
+  );
+}
+'@
+
+W "apps/store/src/app/page.tsx" @'
+export default function HomePage() {
+  return (
+    <main className="min-h-screen bg-brand-cream">
+      <header className="border-b border-brand-sand bg-white">
+        <div className="mx-auto flex min-h-20 max-w-[1200px] items-center justify-between px-5">
+          <div>
+            <p
+              className="text-3xl font-semibold text-green-800"
+              style={{ fontFamily: "var(--font-display)" }}
+            >
+              BNS
+            </p>
+            <p className="text-xs text-ink-500">Bhatia Novelty Store</p>
+          </div>
+          <span className="rounded-sm bg-green-50 px-3 py-2 text-xs font-semibold text-green-700">
+            Phase 1 foundation
+          </span>
+        </div>
+      </header>
+
+      <section className="mx-auto grid min-h-[calc(100vh-80px)] max-w-[1200px] content-center px-5 py-16">
+        <p className="text-xs font-semibold uppercase tracking-[0.14em] text-green-600">
+          ShopWithBNS rebuild
+        </p>
+        <h1
+          className="mt-4 max-w-3xl text-5xl font-semibold leading-tight text-ink-800 md:text-7xl"
+          style={{ fontFamily: "var(--font-display)" }}
+        >
+          A strong foundation for the new ShopWithBNS store.
+        </h1>
+        <div className="mt-5 h-0.5 w-12 bg-brand-gold" />
+        <p className="mt-6 max-w-2xl text-lg leading-8 text-ink-600">
+          The storefront shell is running. Catalogue, customer accounts and checkout are
+          connected after the ERP is complete.
+        </p>
+        <dl className="mt-10 grid max-w-3xl gap-4 sm:grid-cols-3">
+          {[
+            ["Storefront", "Next.js"],
+            ["ERP", "React and Vite"],
+            ["Backend", "NestJS and Express"]
+          ].map(([label, value]) => (
+            <div key={label} className="border border-brand-sand bg-white p-5">
+              <dt className="text-xs uppercase tracking-wider text-ink-500">{label}</dt>
+              <dd className="mt-2 font-semibold text-green-700">{value}</dd>
+            </div>
+          ))}
+        </dl>
+      </section>
+    </main>
+  );
+}
+'@
+
+W "apps/store/src/app/not-found.tsx" @'
+import Link from "next/link";
+
+export default function NotFound() {
+  return (
+    <main className="grid min-h-screen place-items-center bg-brand-cream p-6">
+      <div className="max-w-lg text-center">
+        <p className="text-sm font-semibold text-green-600">404</p>
+        <h1 className="mt-2 text-5xl font-semibold text-ink-800">Page not found</h1>
+        <p className="mt-4 text-ink-600">This link does not point to an available page.</p>
+        <Link
+          href="/"
+          className="mt-7 inline-flex min-h-11 items-center rounded-md bg-green-600 px-5 font-semibold text-white"
+        >
+          Return home
+        </Link>
+      </div>
+    </main>
+  );
+}
+'@
+
+W "apps/store/src/app/error.tsx" @'
+"use client";
+
+export default function ErrorPage({ reset }: { error: Error; reset: () => void }) {
+  return (
+    <main className="grid min-h-screen place-items-center bg-brand-cream p-6">
+      <div className="max-w-lg border border-brand-sand bg-white p-8 text-center">
+        <h1 className="text-4xl font-semibold text-ink-800">Something went wrong</h1>
+        <p className="mt-3 text-ink-600">The page could not be loaded. Please try again.</p>
+        <button
+          onClick={reset}
+          className="mt-6 min-h-11 rounded-md bg-green-600 px-5 font-semibold text-white"
+        >
+          Try again
+        </button>
+      </div>
+    </main>
+  );
+}
+'@
+
+# ---------- packages/ui ----------
+W "packages/ui/package.json" @'
+{
+  "name": "@shopbns/ui",
+  "version": "0.0.1",
+  "private": true,
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "lint": "echo no-op",
+    "typecheck": "echo no-op",
+    "test": "echo no-op",
+    "build": "echo no-op",
+    "clean": "echo no-op"
+  }
+}
+'@
+
+W "packages/ui/src/index.ts" @'
+export const UI_PACKAGE_READY = true;
+'@
+
+# ---------- CI ----------
+Step "Write GitHub Actions workflow"
+
+W ".github/workflows/ci.yml" @'
+name: CI
+
+on:
+  pull_request:
+    branches: [main, develop]
+  push:
+    branches: [main, develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: bns
+          POSTGRES_PASSWORD: bns_ci_password
+          POSTGRES_DB: shopbns
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U bns -d shopbns"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgresql://bns:bns_ci_password@localhost:5432/shopbns?schema=public
+      REDIS_URL: redis://localhost:6379
+      CORS_ORIGINS: http://localhost:5173,http://localhost:3000
+      SESSION_SECRET: ci-session-secret-that-is-definitely-longer-than-32-chars
+      SESSION_COOKIE_NAME: bns_ci_sid
+      SESSION_TTL_SECONDS: 3600
+      CHALLENGE_TTL_SECONDS: 300
+      COOKIE_SECURE: "false"
+      COOKIE_SAMESITE: lax
+      TOTP_ISSUER: ShopWithBNS-CI
+      ADMIN_LOGIN_MAX_PER_15MIN: 5
+      ADMIN_LOGIN_LOCK_SECONDS: 900
+      VITE_API_URL: http://localhost:4000/v1
+      NEXT_PUBLIC_API_URL: http://localhost:4000/v1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with: { run_install: false }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Write API env for tests
+        run: |
+          printf "%s\n" \
+            "NODE_ENV=test" \
+            "PORT=4000" \
+            "LOG_LEVEL=error" \
+            "DATABASE_URL=$DATABASE_URL" \
+            "REDIS_URL=$REDIS_URL" \
+            "CORS_ORIGINS=$CORS_ORIGINS" \
+            "SESSION_SECRET=$SESSION_SECRET" \
+            "SESSION_COOKIE_NAME=$SESSION_COOKIE_NAME" \
+            "SESSION_TTL_SECONDS=$SESSION_TTL_SECONDS" \
+            "CHALLENGE_TTL_SECONDS=$CHALLENGE_TTL_SECONDS" \
+            "COOKIE_SECURE=false" \
+            "COOKIE_SAMESITE=lax" \
+            "TOTP_ISSUER=$TOTP_ISSUER" \
+            "ADMIN_LOGIN_MAX_PER_15MIN=5" \
+            "ADMIN_LOGIN_LOCK_SECONDS=900" > apps/api/.env
+          cp apps/api/.env packages/database/.env
+          echo "VITE_API_URL=$VITE_API_URL" > apps/erp/.env
+          cp apps/store/.env.example apps/store/.env.local
+
+      - run: pnpm db:generate
+      - run: pnpm --filter @shopbns/database exec prisma migrate deploy
+      - run: pnpm format:check
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+
+  secret-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+'@
+
+W ".github/pull_request_template.md" @'
+## Scope
+
+What this change does.
+
+## Verification
+
+- [ ] pnpm format:check
+- [ ] pnpm lint
+- [ ] pnpm typecheck
+- [ ] pnpm test
+- [ ] pnpm build
+- [ ] No .env or secret committed
+
+## Security and data
+
+Describe any change to authentication, permissions, prices, stock, payments or audit.
+Write "None" if not applicable.
+'@
+
+W "docs/architecture/phase-1.md" @'
+# Phase 1 architecture
+
+## Applications and ports
+
+| Application | Port |
+|---|---|
+| Storefront (Next.js) | 3000 |
+| ERP (React and Vite) | 5173 |
+| API (NestJS and Express) | 4000 |
+
+## Local services
+
+| Service | Port | How it runs |
+|---|---|---|
+| PostgreSQL 19 | 5432 | Native Windows service |
+| Redis (Memurai) | 6379 | Native Windows service |
+
+Meilisearch is deliberately deferred to Phase 2, where search is actually built.
+
+## Deliberate version pins
+
+| Package | Pin | Reason |
+|---|---|---|
+| prisma, @prisma/client | ^6 | Prisma 7 is ESM-only with required driver adapters, which breaks the NestJS CommonJS build |
+| tailwindcss | ^3 | Tailwind 4 drops the JS config format used by the shared brand preset |
+| next | ^15 | Next 16 removes `next lint` |
+| zod | ^3 | Schemas are written against the v3 API |
+
+Every other dependency installs at latest and is frozen by pnpm-lock.yaml.
+
+## Authentication
+
+Administrators sign in with email and an Argon2id password, then a TOTP code.
+The session is an opaque random identifier stored in Redis under a SHA-256 hash of
+itself, referenced by an httpOnly cookie scoped to /v1. Sessions are revocable
+immediately on sign out. Customer authentication is a later phase and will use
+separate tables, cookies and sessions.
+
+## Rate limiting
+
+There is no global application rate limit. Public endpoints are unrestricted so that
+many customers can browse at once. Failed admin logins are counted per email and per
+IP address in Redis, so one attacker cannot lock out unrelated users.
+'@
+
+W "docs/runbooks/local-development.md" @'
+# Local development
+
+## Daily start
+
+pnpm dev
+
+PostgreSQL and Memurai run as Windows services and start automatically.
+
+## Useful commands
+
+pnpm phase1:verify     # format, lint, typecheck, test, build
+pnpm db:studio         # browse the database
+pnpm db:seed           # re-create the owner admin
+pnpm db:migrate        # create a new migration after schema changes
+
+## Resetting two-factor authentication during development
+
+pnpm --filter @shopbns/database exec prisma db execute --stdin
+
+Then type:
+
+UPDATE "AdminUser" SET "totpSecret" = NULL, "totpConfirmed" = false;
+
+Press Ctrl+Z then Enter to finish.
+'@
+
+# ---------- Dependency installation ----------
+Step "Install dependencies (latest stable, with documented pins)"
+
+Say "  This downloads packages and takes several minutes." 'DarkGray'
+
+pnpm add -w -D turbo@latest typescript@latest prettier@latest rimraf@latest
+
+pnpm --filter @shopbns/config add -D typescript@latest eslint@latest `
+  "@typescript-eslint/parser@latest" "@typescript-eslint/eslint-plugin@latest" `
+  eslint-config-prettier@latest "tailwindcss@^3"
+
+pnpm --filter @shopbns/types add "zod@^3"
+pnpm --filter @shopbns/types add -D typescript@latest "@shopbns/config@workspace:*"
+
+pnpm --filter @shopbns/database add "@prisma/client@^6"
+pnpm --filter @shopbns/database add -D "prisma@^6" tsx@latest dotenv@latest `
+  argon2@latest typescript@latest "@types/node@latest" "@shopbns/config@workspace:*"
+
+pnpm --filter @shopbns/ui add -D "@shopbns/config@workspace:*"
+
+pnpm --filter @shopbns/api add "@nestjs/common@latest" "@nestjs/core@latest" `
+  "@nestjs/platform-express@latest" "@nestjs/swagger@latest" "@prisma/client@^6" `
+  argon2@latest cookie-parser@latest helmet@latest ioredis@latest `
+  nestjs-pino@latest pino-http@latest otplib@latest reflect-metadata@latest `
+  rxjs@latest "zod@^3"
+pnpm --filter @shopbns/api add -D "@nestjs/cli@latest" "@nestjs/schematics@latest" `
+  "@nestjs/testing@latest" "@types/cookie-parser@latest" "@types/express@latest" `
+  "@types/jest@latest" "@types/node@latest" "@types/supertest@latest" `
+  jest@latest ts-jest@latest supertest@latest pino-pretty@latest dotenv@latest `
+  eslint@latest "@typescript-eslint/parser@latest" "@typescript-eslint/eslint-plugin@latest" `
+  typescript@latest rimraf@latest "@shopbns/config@workspace:*" "@shopbns/types@workspace:*"
+
+pnpm --filter @shopbns/erp add react@latest react-dom@latest react-router-dom@latest `
+  "@tanstack/react-query@latest" clsx@latest qrcode.react@latest
+pnpm --filter @shopbns/erp add -D vite@latest "@vitejs/plugin-react@latest" `
+  typescript@latest "@types/react@latest" "@types/react-dom@latest" `
+  "tailwindcss@^3" postcss@latest autoprefixer@latest `
+  vitest@latest jsdom@latest "@testing-library/react@latest" `
+  "@testing-library/user-event@latest" "@testing-library/jest-dom@latest" `
+  eslint@latest "@typescript-eslint/parser@latest" "@typescript-eslint/eslint-plugin@latest" `
+  rimraf@latest "@shopbns/config@workspace:*"
+
+pnpm --filter @shopbns/store add "next@^15" react@latest react-dom@latest
+pnpm --filter @shopbns/store add -D typescript@latest "@types/node@latest" `
+  "@types/react@latest" "@types/react-dom@latest" "tailwindcss@^3" `
+  postcss@latest autoprefixer@latest eslint@latest `
+  "@typescript-eslint/parser@latest" "@typescript-eslint/eslint-plugin@latest" `
+  vitest@latest rimraf@latest "@shopbns/config@workspace:*"
+
+Good "All dependencies installed"
+
+# ---------- Database ----------
+Step "Generate Prisma client"
+pnpm db:generate
+Good "Prisma client generated"
+
+Step "Apply database migration"
+pnpm --filter @shopbns/database exec prisma migrate dev --name init_phase1 --skip-seed
+Good "Migration applied"
+
+Step "Seed owner administrator"
+pnpm db:seed
+Good "Owner seeded"
+
+# ---------- Verification ----------
+Step "Verification: format"
+pnpm format | Out-Null
+pnpm format:check
+Good "Formatting clean"
+
+Step "Verification: lint"
+pnpm lint
+Good "Lint clean"
+
+Step "Verification: typecheck"
+pnpm typecheck
+Good "Types clean"
+
+Step "Verification: tests"
+pnpm test
+Good "All tests passed"
+
+Step "Verification: production builds"
+pnpm build
+Good "All builds succeeded"
+
+# ---------- Final report ----------
+Write-Host ""
+Write-Host "==================================================" -ForegroundColor Green
+Write-Host "   PHASE 1 READY" -ForegroundColor Green
+Write-Host "==================================================" -ForegroundColor Green
+Write-Host ""
+Write-Host "Start everything:" -ForegroundColor Cyan
+Write-Host "   pnpm dev"
+Write-Host ""
+Write-Host "Then open:" -ForegroundColor Cyan
+Write-Host "   Storefront   http://localhost:3000"
+Write-Host "   ERP          http://localhost:5173"
+Write-Host "   API health   http://localhost:4000/v1/health"
+Write-Host "   API docs     http://localhost:4000/docs"
+Write-Host ""
+Write-Host "Sign in to the ERP with:" -ForegroundColor Cyan
+Write-Host "   owner@shopbns.local"
+Write-Host "   ChangeMe!Dev123"
+Write-Host ""
+Write-Host "You will be asked to scan a QR code into an authenticator app." -ForegroundColor Yellow
+Write-Host "After that, every sign in needs the password and a 6 digit code." -ForegroundColor Yellow
+Write-Host ""
+Write-Host "Re-run all checks at any time with:  pnpm phase1:verify" -ForegroundColor Cyan
+Write-Host ""

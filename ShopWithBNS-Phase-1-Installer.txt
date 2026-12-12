@@ -1,0 +1,1302 @@
+ShopWithBNS — Phase 1 Installer
+
+One PowerShell file. No Docker. Native PostgreSQL 19. Latest compatible stable stack.
+
+What you do
+
+1. Save the installer. Copy the entire script in section 3 into a file named shopbns-phase1-installer.ps1 inside the empty shopBNS repository folder on your computer.
+2. Install prerequisites once (section 2). You already have PostgreSQL 19 and the shopbns database. You still need Node.js LTS and Memurai (free Windows Redis).
+3. Run the installer. Open PowerShell in the shopBNS folder and run:
+   Set-ExecutionPolicy -Scope Process Bypass -Force
+   .\shopbns-phase1-installer.ps1
+4. Enter your PostgreSQL password when prompted (you set it during PostgreSQL install).
+5. Wait. The installer writes every file, installs every dependency, generates the Prisma client, applies the database migration, seeds the owner admin, runs lint, typecheck, tests, and builds. Full fresh run is about 5–8 minutes on a typical machine.
+6. Read the final report. It prints a green PHASE 1 READY banner or a red summary of what failed. If anything fails, paste the output back to me and I will fix it.
+7. Start everything with one command:
+   pnpm dev
+
+That is it. You do not create any folders by hand, do not copy files, do not edit configs, do not run migration commands, do not write any code.
+
+1. What this Phase 1 delivers
+
+Area	Delivered
+Monorepo	pnpm workspaces + Turborepo + strict TypeScript + Prettier + ESLint
+Backend	NestJS + Express, Pino logs, Helmet, cookie-parser, strict CORS, request IDs, Zod validation, uniform error envelope, Swagger in dev
+Admin authentication	Email + password (Argon2id), mandatory TOTP 2FA, Redis-backed opaque server sessions, httpOnly cookies
+Rate control	Per-identity (email + IP) brute-force limit on login only; no limit on public browsing
+Database	Prisma 6 schema with AdminUser + AuditLog, migration, seed
+ERP shell	React + Vite + Tailwind: login → first-time 2FA setup → 2FA verify → protected dashboard
+Storefront shell	Next.js App Router landing page with brand tokens
+Health	/v1/health (always) + /v1/ready (checks Postgres + Redis)
+Tests	Jest + Supertest API suite: foundation, security, health, readiness, admin login, 2FA, session, concurrency, per-identity rate limit
+Component tests	Vitest + Testing Library on ERP shared button
+CI	GitHub Actions runs lint, typecheck, tests, builds against ephemeral Postgres + Redis
+Dev UX	pnpm dev runs API + ERP + storefront in parallel
+
+Phase 1 does not include Meilisearch, customer features, or any catalogue, order or payment code. Those are later phases.
+
+2. One-time prerequisites
+
+2.1 Node.js LTS
+
+Install the current LTS from https://nodejs.org. Verify in a fresh PowerShell:
+
+node --version
+
+Should print v22.x or v24.x (whichever is the active LTS at your install time). If it prints nothing, close and reopen PowerShell.
+
+2.2 pnpm
+
+corepack enable
+corepack prepare pnpm@latest --activate
+pnpm --version
+
+2.3 PostgreSQL 19
+
+You confirmed this works. Just make sure:
+
+psql -U postgres -l
+
+shows shopbns in the list. If not:
+
+psql -U postgres -c "CREATE DATABASE shopbns;"
+
+2.4 Memurai (Windows-native Redis)
+
+Download the free Developer edition from https://www.memurai.com/get-memurai, run the installer with defaults. It installs as a Windows service and starts automatically. Verify:
+
+Get-Service Memurai* | Format-Table Name, Status
+memurai-cli ping
+
+Must return Running and PONG. If memurai-cli is not recognised, open a new PowerShell window (PATH refresh).
+
+2.5 Clone the empty repo and branch
+
+cd C:\Projects
+git clone https://github.com/Kj2966/shopBNS.git
+cd shopBNS
+
+git switch -c develop
+git push -u origin develop
+git switch -c feat/p1-foundation
+
+Now save the installer from section 3 into this folder and run it.
+
+3. The installer
+
+# shopbns-phase1-installer.ps1
+# ShopWithBNS Phase 1 — full foundation generator for Windows, no Docker.
+# Run from the repository root. Idempotent: safe to re-run.
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$root = (Get-Location).Path
+
+function Say($msg, $color = 'Cyan')  { Write-Host $msg -ForegroundColor $color }
+function Step($msg)                   { Say "`n== $msg ==" 'Cyan' }
+function Good($msg)                   { Say "  [OK] $msg" 'Green' }
+function Warn($msg)                   { Say "  [!!] $msg" 'Yellow' }
+function Fail($msg)                   { Say "  [XX] $msg" 'Red'; throw $msg }
+function W($rel, $content) {
+  $path = Join-Path $root $rel
+  $dir  = Split-Path -Parent $path
+  if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+  [IO.File]::WriteAllText($path, $content, (New-Object System.Text.UTF8Encoding $false))
+}
+
+Say "`nShopWithBNS :: Phase 1 installer" 'Magenta'
+Say "Root: $root"
+
+# ---------- Preflight ----------
+Step "Preflight checks"
+try { $nodeV = node --version; Good "Node $nodeV" } catch { Fail "Node.js not found. Install the LTS from https://nodejs.org" }
+try { $pnpmV = pnpm --version; Good "pnpm $pnpmV" } catch { Fail "pnpm not found. Run: corepack enable; corepack prepare pnpm@latest --activate" }
+try { $psqlV = (& psql --version); Good "$psqlV" } catch { Warn "psql not on PATH (optional)" }
+try { (memurai-cli ping | Out-Null); Good "Memurai responds to PING" } catch { Fail "Memurai not reachable on 127.0.0.1:6379. Install from https://www.memurai.com/get-memurai and ensure the service is running." }
+
+# ---------- Collect secrets ----------
+Step "Collect local configuration"
+$pgPassword = Read-Host "PostgreSQL password for user 'postgres'" -AsSecureString
+$pgPasswordPlain = [System.Net.NetworkCredential]::new("", $pgPassword).Password
+if ([string]::IsNullOrWhiteSpace($pgPasswordPlain)) { Fail "PostgreSQL password is required." }
+
+# URL-encode the password for the connection string
+Add-Type -AssemblyName System.Web
+$pgPasswordEncoded = [System.Web.HttpUtility]::UrlEncode($pgPasswordPlain)
+$databaseUrl = "postgresql://postgres:$pgPasswordEncoded@localhost:5432/shopbns?schema=public"
+
+# Verify DB connectivity
+Step "Verify PostgreSQL connectivity"
+$env:PGPASSWORD = $pgPasswordPlain
+try {
+  $null = & psql -U postgres -d shopbns -c "SELECT 1;" 2>&1
+  if ($LASTEXITCODE -ne 0) { throw "psql returned $LASTEXITCODE" }
+  Good "Connected to shopbns database"
+} catch {
+  Fail "Cannot connect to PostgreSQL 'shopbns'. Check password and that the database exists."
+} finally {
+  Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+}
+
+# Session secret
+$sessionSecretBytes = New-Object byte[] 48
+[System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($sessionSecretBytes)
+$sessionSecret = [Convert]::ToBase64String($sessionSecretBytes)
+
+# ---------- Root files ----------
+Step "Write repository configuration"
+
+W ".gitignore" @'
+node_modules
+.pnpm-store
+.turbo
+dist
+build
+coverage
+.next
+.cache
+*.tsbuildinfo
+
+.env
+.env.*
+!.env.example
+apps/*/.env
+apps/*/.env.*
+!apps/*/.env.example
+packages/*/.env
+packages/*/.env.*
+!packages/*/.env.example
+
+*.log
+.DS_Store
+Thumbs.db
+playwright-report
+test-results
+shopbns-phase1-installer.ps1
+'@
+
+W ".editorconfig" @'
+root = true
+[*]
+charset = utf-8
+indent_style = space
+indent_size = 2
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+[*.md]
+trim_trailing_whitespace = false
+'@
+
+W ".npmrc" @'
+auto-install-peers=true
+strict-peer-dependencies=false
+'@
+
+W ".prettierrc" @'
+{
+  "semi": true,
+  "singleQuote": false,
+  "trailingComma": "all",
+  "printWidth": 90,
+  "arrowParens": "always"
+}
+'@
+
+W ".prettierignore" @'
+node_modules
+dist
+build
+.next
+.turbo
+coverage
+pnpm-lock.yaml
+packages/database/prisma/migrations
+'@
+
+W "pnpm-workspace.yaml" @'
+packages:
+  - "apps/*"
+  - "packages/*"
+'@
+
+W "turbo.json" @'
+{
+  "$schema": "https://turbo.build/schema.json",
+  "ui": "stream",
+  "tasks": {
+    "build": { "dependsOn": ["^build"], "outputs": ["dist/**", ".next/**", "!.next/cache/**"] },
+    "dev":   { "cache": false, "persistent": true },
+    "lint":  { "dependsOn": ["^build"] },
+    "typecheck": { "dependsOn": ["^build"] },
+    "test":  { "dependsOn": ["^build"], "outputs": ["coverage/**"] },
+    "clean": { "cache": false }
+  }
+}
+'@
+
+W "tsconfig.base.json" @'
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "declaration": false,
+    "incremental": true
+  },
+  "exclude": ["node_modules", "dist", "build", ".next", ".turbo", "coverage"]
+}
+'@
+
+W "package.json" @'
+{
+  "name": "shopbns",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "dev": "turbo run dev --parallel",
+    "build": "turbo run build",
+    "lint": "turbo run lint",
+    "typecheck": "turbo run typecheck",
+    "test": "turbo run test",
+    "clean": "turbo run clean",
+    "format": "prettier --write \"**/*.{ts,tsx,js,jsx,md,json,yml,yaml}\"",
+    "format:check": "prettier --check \"**/*.{ts,tsx,js,jsx,md,json,yml,yaml}\"",
+    "db:generate": "pnpm --filter @shopbns/database exec prisma generate",
+    "db:migrate": "pnpm --filter @shopbns/database exec prisma migrate dev",
+    "db:deploy": "pnpm --filter @shopbns/database exec prisma migrate deploy",
+    "db:studio": "pnpm --filter @shopbns/database exec prisma studio",
+    "db:seed": "pnpm --filter @shopbns/database run seed",
+    "phase1:verify": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test && pnpm build"
+  },
+  "engines": { "node": ">=20" },
+  "devDependencies": {}
+}
+'@
+
+W ".env.example" @'
+NODE_ENV=development
+TZ=Asia/Kolkata
+'@
+
+W "README.md" @'
+# ShopWithBNS
+
+Monorepo for ShopWithBNS. Phase 1 foundation complete.
+
+Start everything locally:
+
+pnpm dev
+
+| App | URL |
+|---|---|
+| Storefront | http://localhost:3000 |
+| ERP        | http://localhost:5173 |
+| API        | http://localhost:4000/v1/health |
+| API docs   | http://localhost:4000/docs (dev only) |
+
+Default seeded owner:
+
+- Email: `owner@shopbns.local`
+- Password: `ChangeMe!Dev123`
+
+On first login you must enrol TOTP. After that every login needs password + code.
+'@
+
+# Root .env
+W ".env" @'
+NODE_ENV=development
+TZ=Asia/Kolkata
+'@
+
+# ---------- packages/config ----------
+Step "Write packages/config"
+
+W "packages/config/package.json" @'
+{
+  "name": "@shopbns/config",
+  "version": "0.0.1",
+  "private": true,
+  "exports": {
+    "./tsconfig/base.json": "./tsconfig/base.json",
+    "./tsconfig/node.json": "./tsconfig/node.json",
+    "./tsconfig/react.json": "./tsconfig/react.json",
+    "./tailwind/preset.cjs": "./tailwind/preset.cjs"
+  },
+  "scripts": {
+    "lint": "echo no-op",
+    "typecheck": "echo no-op",
+    "test": "echo no-op",
+    "build": "echo no-op",
+    "clean": "echo no-op"
+  }
+}
+'@
+
+W "packages/config/tsconfig/base.json" @'
+{ "extends": "../../../tsconfig.base.json" }
+'@
+
+W "packages/config/tsconfig/node.json" @'
+{
+  "extends": "./base.json",
+  "compilerOptions": {
+    "module": "CommonJS",
+    "moduleResolution": "Node",
+    "experimentalDecorators": true,
+    "emitDecoratorMetadata": true,
+    "types": ["node"]
+  }
+}
+'@
+
+W "packages/config/tsconfig/react.json" @'
+{
+  "extends": "./base.json",
+  "compilerOptions": {
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "allowSyntheticDefaultImports": true,
+    "noEmit": true
+  }
+}
+'@
+
+W "packages/config/tailwind/preset.cjs" @'
+module.exports = {
+  theme: {
+    extend: {
+      colors: {
+        brand: { gold: "#DDC771", green: "#2D6C4E", cream: "#F3F2ED", sand: "#E2D9BE" },
+        green: {
+          50: "#EEF5F1", 100: "#D6E7DD", 200: "#AFD0BC", 300: "#7FB497",
+          400: "#4F9471", 500: "#3A7E5C", 600: "#2D6C4E", 700: "#245940",
+          800: "#1B4631", 900: "#133324"
+        },
+        ink: {
+          0: "#FFFFFF", 50: "#F3F2ED", 100: "#EBE8DF", 200: "#E2D9BE",
+          300: "#CFC6AB", 400: "#A89F86", 500: "#7D7560", 600: "#5C553F",
+          700: "#3F3A2B", 800: "#2A2619", 900: "#1A170F"
+        }
+      },
+      fontFamily: {
+        display: ["Cormorant Garamond", "Georgia", "serif"],
+        sans: ["Montserrat", "Segoe UI", "Roboto", "Arial", "sans-serif"]
+      },
+      borderRadius: { sm: "4px", md: "6px", lg: "10px" }
+    }
+  }
+};
+'@
+
+# ---------- packages/types ----------
+Step "Write packages/types"
+
+W "packages/types/package.json" @'
+{
+  "name": "@shopbns/types",
+  "version": "0.0.1",
+  "private": true,
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "lint": "echo no-op",
+    "typecheck": "tsc --noEmit",
+    "test": "echo no-op",
+    "build": "echo no-op",
+    "clean": "echo no-op"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}
+'@
+
+W "packages/types/tsconfig.json" @'
+{ "extends": "@shopbns/config/tsconfig/node.json", "include": ["src"] }
+'@
+
+W "packages/types/src/index.ts" @'
+export * from "./auth";
+'@
+
+W "packages/types/src/auth.ts" @'
+import { z } from "zod";
+
+export const AdminLoginBody = z.object({
+  email: z.string().trim().email().max(254),
+  password: z.string().min(1).max(256)
+}).strict();
+export type AdminLoginBody = z.infer<typeof AdminLoginBody>;
+
+export const AdminVerify2faBody = z.object({
+  challengeToken: z.string().min(32).max(512),
+  code: z.string().regex(/^\d{6}$/)
+}).strict();
+export type AdminVerify2faBody = z.infer<typeof AdminVerify2faBody>;
+
+export const AdminConfirm2faBody = z.object({
+  code: z.string().regex(/^\d{6}$/)
+}).strict();
+export type AdminConfirm2faBody = z.infer<typeof AdminConfirm2faBody>;
+'@
+
+# ---------- packages/database ----------
+Step "Write packages/database"
+
+W "packages/database/package.json" @'
+{
+  "name": "@shopbns/database",
+  "version": "0.0.1",
+  "private": true,
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "lint": "echo no-op",
+    "typecheck": "tsc --noEmit",
+    "test": "echo no-op",
+    "build": "echo no-op",
+    "clean": "echo no-op",
+    "seed": "tsx prisma/seed.ts"
+  },
+  "prisma": { "schema": "prisma/schema.prisma" }
+}
+'@
+
+W "packages/database/tsconfig.json" @'
+{ "extends": "@shopbns/config/tsconfig/node.json", "include": ["src", "prisma"] }
+'@
+
+W "packages/database/src/index.ts" @'
+export { PrismaClient, Prisma, AdminRole, AdminStatus } from "@prisma/client";
+'@
+
+W "packages/database/prisma/schema.prisma" @'
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model AdminUser {
+  id               String      @id @default(cuid())
+  email            String      @unique
+  name             String
+  role             AdminRole   @default(STAFF)
+  status           AdminStatus @default(ACTIVE)
+  passwordHash     String
+  totpSecret       String?
+  totpConfirmed    Boolean     @default(false)
+  lastLoginAt      DateTime?
+  failedLoginCount Int         @default(0)
+  lockedUntil      DateTime?
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+
+  @@index([status])
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorType  String
+  actorId    String?
+  action     String
+  entityType String?
+  entityId   String?
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  @@index([actorId])
+  @@index([entityType, entityId])
+  @@index([createdAt])
+}
+
+enum AdminRole {
+  OWNER
+  STAFF
+}
+
+enum AdminStatus {
+  ACTIVE
+  DISABLED
+}
+'@
+
+W "packages/database/prisma/seed.ts" @'
+import { PrismaClient, AdminRole, AdminStatus } from "@prisma/client";
+import * as argon2 from "argon2";
+import * as dotenv from "dotenv";
+import * as path from "path";
+
+dotenv.config({ path: path.resolve(__dirname, "..", ".env") });
+
+const prisma = new PrismaClient();
+
+async function main() {
+  const email = process.env.SEED_ADMIN_EMAIL ?? "owner@shopbns.local";
+  const password = process.env.SEED_ADMIN_PASSWORD ?? "ChangeMe!Dev123";
+  const name = process.env.SEED_ADMIN_NAME ?? "Dev Owner";
+
+  const passwordHash = await argon2.hash(password, {
+    type: argon2.argon2id, memoryCost: 19456, timeCost: 2, parallelism: 1
+  });
+
+  await prisma.adminUser.upsert({
+    where: { email },
+    update: { name, status: AdminStatus.ACTIVE },
+    create: { email, name, passwordHash, role: AdminRole.OWNER, status: AdminStatus.ACTIVE }
+  });
+
+  console.info("[seed] owner ready:", email);
+  console.info("[seed] password :", password);
+}
+
+main().catch((e) => { console.error(e); process.exit(1); })
+  .finally(async () => { await prisma.$disconnect(); });
+'@
+
+W "packages/database/.env.example" @'
+DATABASE_URL="postgresql://postgres:YOUR_PASSWORD@localhost:5432/shopbns?schema=public"
+SEED_ADMIN_EMAIL="owner@shopbns.local"
+SEED_ADMIN_PASSWORD="ChangeMe!Dev123"
+SEED_ADMIN_NAME="Dev Owner"
+'@
+
+W "packages/database/.env" @"
+DATABASE_URL="$databaseUrl"
+SEED_ADMIN_EMAIL="owner@shopbns.local"
+SEED_ADMIN_PASSWORD="ChangeMe!Dev123"
+SEED_ADMIN_NAME="Dev Owner"
+"@
+
+# ---------- apps/api ----------
+Step "Write apps/api"
+
+W "apps/api/package.json" @'
+{
+  "name": "@shopbns/api",
+  "version": "0.0.1",
+  "private": true,
+  "scripts": {
+    "dev": "nest start --watch",
+    "build": "nest build",
+    "start": "node dist/main.js",
+    "lint": "eslint src test",
+    "typecheck": "tsc --noEmit",
+    "test": "jest --runInBand --forceExit",
+    "clean": "rimraf dist coverage"
+  },
+  "jest": {
+    "testEnvironment": "node",
+    "moduleFileExtensions": ["ts", "js", "json"],
+    "rootDir": ".",
+    "testRegex": ".*\\.(spec|e2e-spec)\\.ts$",
+    "transform": { "^.+\\.ts$": ["ts-jest", { "tsconfig": "tsconfig.json", "isolatedModules": true }] },
+    "testTimeout": 30000,
+    "setupFiles": ["<rootDir>/test/setup.ts"]
+  }
+}
+'@
+
+W "apps/api/tsconfig.json" @'
+{
+  "extends": "@shopbns/config/tsconfig/node.json",
+  "compilerOptions": {
+    "outDir": "./dist",
+    "sourceMap": true,
+    "types": ["node", "jest"]
+  },
+  "include": ["src", "test"]
+}
+'@
+
+W "apps/api/tsconfig.build.json" @'
+{ "extends": "./tsconfig.json", "exclude": ["node_modules", "dist", "test", "**/*.spec.ts", "**/*.e2e-spec.ts"] }
+'@
+
+W "apps/api/nest-cli.json" @'
+{
+  "$schema": "https://json.schemastore.org/nest-cli",
+  "collection": "@nestjs/schematics",
+  "sourceRoot": "src",
+  "compilerOptions": { "tsConfigPath": "tsconfig.build.json", "deleteOutDir": true }
+}
+'@
+
+W "apps/api/.env.example" @'
+NODE_ENV=development
+PORT=4000
+LOG_LEVEL=info
+
+DATABASE_URL="postgresql://postgres:YOUR_PASSWORD@localhost:5432/shopbns?schema=public"
+REDIS_URL="redis://localhost:6379"
+
+CORS_ORIGINS="http://localhost:5173,http://localhost:3000"
+SESSION_SECRET="generate-a-64-char-random-value"
+SESSION_COOKIE_NAME="bns_adm_sid"
+SESSION_TTL_SECONDS=43200
+CHALLENGE_TTL_SECONDS=300
+COOKIE_SECURE=false
+COOKIE_SAMESITE=lax
+
+TOTP_ISSUER="ShopWithBNS"
+
+ADMIN_LOGIN_MAX_PER_15MIN=5
+ADMIN_LOGIN_LOCK_SECONDS=900
+'@
+
+W "apps/api/.env" @"
+NODE_ENV=development
+PORT=4000
+LOG_LEVEL=info
+
+DATABASE_URL="$databaseUrl"
+REDIS_URL="redis://localhost:6379"
+
+CORS_ORIGINS="http://localhost:5173,http://localhost:3000"
+SESSION_SECRET="$sessionSecret"
+SESSION_COOKIE_NAME="bns_adm_sid"
+SESSION_TTL_SECONDS=43200
+CHALLENGE_TTL_SECONDS=300
+COOKIE_SECURE=false
+COOKIE_SAMESITE=lax
+
+TOTP_ISSUER="ShopWithBNS"
+
+ADMIN_LOGIN_MAX_PER_15MIN=5
+ADMIN_LOGIN_LOCK_SECONDS=900
+"@
+
+W "apps/api/eslint.config.mjs" @'
+import tsParser from "@typescript-eslint/parser";
+import tsPlugin from "@typescript-eslint/eslint-plugin";
+
+export default [
+  { ignores: ["dist/**", "coverage/**", "node_modules/**"] },
+  {
+    files: ["src/**/*.ts", "test/**/*.ts"],
+    languageOptions: { parser: tsParser, parserOptions: { ecmaVersion: 2022, sourceType: "module" } },
+    plugins: { "@typescript-eslint": tsPlugin },
+    rules: {
+      ...tsPlugin.configs.recommended.rules,
+      "@typescript-eslint/no-explicit-any": "off",
+      "@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_", varsIgnorePattern: "^_" }],
+      "no-console": "off",
+      "eqeqeq": ["error", "always"]
+    }
+  }
+];
+'@
+
+# ---- API source ----
+W "apps/api/src/main.ts" @'
+import "reflect-metadata";
+import { NestFactory } from "@nestjs/core";
+import type { NestExpressApplication } from "@nestjs/platform-express";
+import { Logger } from "nestjs-pino";
+import { AppModule } from "./app.module";
+import { EnvService } from "./core/config/env.service";
+import { configureApp } from "./core/bootstrap/configure-app";
+
+async function bootstrap() {
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, { bufferLogs: true });
+  await configureApp(app);
+  const env = app.get(EnvService);
+  await app.listen(env.port, "0.0.0.0");
+  app.get(Logger).log(`API listening on http://localhost:${env.port}/v1`);
+}
+
+bootstrap().catch((e) => { console.error("Bootstrap failed", e); process.exit(1); });
+'@
+
+W "apps/api/src/app.module.ts" @'
+import { Module } from "@nestjs/common";
+import { ConfigModule } from "./core/config/config.module";
+import { LoggerModule } from "./core/logger/logger.module";
+import { PrismaModule } from "./core/prisma/prisma.module";
+import { RedisModule } from "./core/redis/redis.module";
+import { AuditModule } from "./audit/audit.module";
+import { HealthModule } from "./health/health.module";
+import { AuthModule } from "./auth/auth.module";
+import { AdminsModule } from "./admins/admins.module";
+
+@Module({
+  imports: [ConfigModule, LoggerModule, PrismaModule, RedisModule, AuditModule, HealthModule, AuthModule, AdminsModule]
+})
+export class AppModule {}
+'@
+
+W "apps/api/src/core/config/env.schema.ts" @'
+import { z } from "zod";
+
+export const EnvSchema = z.object({
+  NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
+  PORT: z.coerce.number().int().min(1).max(65535).default(4000),
+  LOG_LEVEL: z.enum(["fatal","error","warn","info","debug","trace"]).default("info"),
+  DATABASE_URL: z.string().min(1),
+  REDIS_URL: z.string().min(1),
+  CORS_ORIGINS: z.string().default("http://localhost:5173,http://localhost:3000"),
+  SESSION_SECRET: z.string().min(32, "SESSION_SECRET must be at least 32 characters"),
+  SESSION_COOKIE_NAME: z.string().default("bns_adm_sid"),
+  SESSION_TTL_SECONDS: z.coerce.number().int().min(60).default(43200),
+  CHALLENGE_TTL_SECONDS: z.coerce.number().int().min(30).max(900).default(300),
+  COOKIE_SECURE: z.coerce.boolean().default(false),
+  COOKIE_SAMESITE: z.enum(["lax","strict","none"]).default("lax"),
+  TOTP_ISSUER: z.string().default("ShopWithBNS"),
+  ADMIN_LOGIN_MAX_PER_15MIN: z.coerce.number().int().min(1).default(5),
+  ADMIN_LOGIN_LOCK_SECONDS: z.coerce.number().int().min(60).default(900)
+});
+
+export type Env = z.infer<typeof EnvSchema>;
+'@
+
+W "apps/api/src/core/config/env.service.ts" @'
+import { Injectable } from "@nestjs/common";
+import { EnvSchema, Env } from "./env.schema";
+
+@Injectable()
+export class EnvService {
+  private readonly env: Env;
+  constructor() {
+    const parsed = EnvSchema.safeParse(process.env);
+    if (!parsed.success) {
+      const issues = parsed.error.issues.map((i) => `  - ${i.path.join(".")}: ${i.message}`).join("\n");
+      throw new Error(`Invalid environment configuration:\n${issues}`);
+    }
+    this.env = parsed.data;
+  }
+  get nodeEnv() { return this.env.NODE_ENV; }
+  get isProd() { return this.env.NODE_ENV === "production"; }
+  get isTest() { return this.env.NODE_ENV === "test"; }
+  get port() { return this.env.PORT; }
+  get logLevel() { return this.env.LOG_LEVEL; }
+  get databaseUrl() { return this.env.DATABASE_URL; }
+  get redisUrl() { return this.env.REDIS_URL; }
+  get corsOrigins() { return this.env.CORS_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean); }
+  get sessionSecret() { return this.env.SESSION_SECRET; }
+  get sessionCookieName() { return this.env.SESSION_COOKIE_NAME; }
+  get sessionTtlSeconds() { return this.env.SESSION_TTL_SECONDS; }
+  get challengeTtlSeconds() { return this.env.CHALLENGE_TTL_SECONDS; }
+  get cookieSecure() { return this.env.COOKIE_SECURE; }
+  get cookieSameSite(): "lax"|"strict"|"none" { return this.env.COOKIE_SAMESITE; }
+  get totpIssuer() { return this.env.TOTP_ISSUER; }
+  get loginMaxPer15Min() { return this.env.ADMIN_LOGIN_MAX_PER_15MIN; }
+  get loginLockSeconds() { return this.env.ADMIN_LOGIN_LOCK_SECONDS; }
+}
+'@
+
+W "apps/api/src/core/config/config.module.ts" @'
+import { Global, Module } from "@nestjs/common";
+import { EnvService } from "./env.service";
+@Global()
+@Module({ providers: [EnvService], exports: [EnvService] })
+export class ConfigModule {}
+'@
+
+W "apps/api/src/core/logger/logger.module.ts" @'
+import { Module } from "@nestjs/common";
+import { LoggerModule as PinoLoggerModule } from "nestjs-pino";
+import { EnvService } from "../config/env.service";
+import { ConfigModule } from "../config/config.module";
+
+@Module({
+  imports: [
+    PinoLoggerModule.forRootAsync({
+      imports: [ConfigModule],
+      inject: [EnvService],
+      useFactory: (env: EnvService) => ({
+        pinoHttp: {
+          level: env.logLevel,
+          transport: env.isProd ? undefined : { target: "pino-pretty", options: { singleLine: true, colorize: true } },
+          redact: {
+            paths: [
+              "req.headers.cookie",
+              "req.headers.authorization",
+              "req.body.password",
+              "req.body.code",
+              "req.body.challengeToken",
+              "res.headers['set-cookie']"
+            ],
+            censor: "[redacted]"
+          },
+          customProps: (req: any) => ({ requestId: req.id }),
+          serializers: {
+            req: (req: any) => ({ id: req.id, method: req.method, url: req.url }),
+            res: (res: any) => ({ statusCode: res.statusCode })
+          },
+          autoLogging: { ignore: (req: any) => req.url === "/v1/health" || req.url === "/v1/ready" }
+        }
+      })
+    })
+  ]
+})
+export class LoggerModule {}
+'@
+
+W "apps/api/src/core/errors/http-exception.filter.ts" @'
+import { ArgumentsHost, Catch, ExceptionFilter, HttpException, HttpStatus, Logger } from "@nestjs/common";
+import { ZodError } from "zod";
+import type { Request, Response } from "express";
+import { EnvService } from "../config/env.service";
+
+const CODE_FOR: Record<number, string> = {
+  400:"BAD_REQUEST", 401:"UNAUTHORIZED", 403:"FORBIDDEN", 404:"NOT_FOUND",
+  409:"CONFLICT", 422:"UNPROCESSABLE_ENTITY", 429:"TOO_MANY_REQUESTS",
+  500:"INTERNAL_ERROR", 503:"SERVICE_UNAVAILABLE"
+};
+
+@Catch()
+export class HttpExceptionFilter implements ExceptionFilter {
+  private readonly logger = new Logger("Exception");
+  constructor(private readonly env: EnvService) {}
+
+  catch(exception: unknown, host: ArgumentsHost) {
+    const ctx = host.switchToHttp();
+    const res = ctx.getResponse<Response>();
+    const req = ctx.getRequest<Request>();
+    const requestId = (req as any).id as string | undefined;
+
+    let status = HttpStatus.INTERNAL_SERVER_ERROR;
+    let code = "INTERNAL_ERROR";
+    let message = "Something went wrong.";
+    let field: string | undefined;
+    let details: Record<string, unknown> | undefined;
+
+    if (exception instanceof HttpException) {
+      status = exception.getStatus();
+      const body = exception.getResponse();
+      if (typeof body === "string") { message = body; code = CODE_FOR[status] ?? `HTTP_${status}`; }
+      else if (body && typeof body === "object") {
+        const b = body as Record<string, unknown>;
+        code = typeof b.code === "string" ? b.code : (CODE_FOR[status] ?? `HTTP_${status}`);
+        const m = b.message;
+        message = Array.isArray(m) ? m.join(", ") : (typeof m === "string" ? m : message);
+        field = typeof b.field === "string" ? b.field : undefined;
+        details = b.details && typeof b.details === "object" ? (b.details as Record<string, unknown>) : undefined;
+      }
+    } else if (exception instanceof ZodError) {
+      status = HttpStatus.BAD_REQUEST;
+      code = "VALIDATION_ERROR";
+      message = "The request contains invalid data.";
+      field = exception.issues[0]?.path.join(".");
+      details = { issues: exception.issues.map((i) => ({ field: i.path.join("."), message: i.message })) };
+    } else {
+      this.logger.error({
+        requestId, method: req.method, path: req.originalUrl,
+        exception: exception instanceof Error ? { name: exception.name, message: exception.message, stack: this.env.isProd ? undefined : exception.stack } : exception
+      }, "Unhandled request error");
+    }
+
+    res.status(status).json({
+      code, message,
+      ...(field ? { field } : {}),
+      ...(details ? { details } : {}),
+      ...(requestId ? { requestId } : {})
+    });
+  }
+}
+'@
+
+W "apps/api/src/core/bootstrap/configure-app.ts" @'
+import type { INestApplication } from "@nestjs/common";
+import type { NestExpressApplication } from "@nestjs/platform-express";
+import { SwaggerModule, DocumentBuilder } from "@nestjs/swagger";
+import { Logger } from "nestjs-pino";
+import helmet from "helmet";
+import cookieParser from "cookie-parser";
+import { randomUUID } from "crypto";
+import { EnvService } from "../config/env.service";
+import { HttpExceptionFilter } from "../errors/http-exception.filter";
+
+export async function configureApp(app: INestApplication): Promise<INestApplication> {
+  const expressApp = app as NestExpressApplication;
+  const env = app.get(EnvService);
+
+  app.useLogger(app.get(Logger));
+
+  expressApp.use((req: any, res: any, next: () => void) => {
+    const supplied = req.headers["x-request-id"];
+    req.id = (typeof supplied === "string" && supplied.length > 0 && supplied.length <= 128) ? supplied : randomUUID();
+    res.setHeader("x-request-id", req.id);
+    next();
+  });
+
+  expressApp.use(helmet({
+    crossOriginResourcePolicy: { policy: "same-site" },
+    contentSecurityPolicy: env.isProd ? undefined : false
+  }));
+  expressApp.use(cookieParser(env.sessionSecret));
+
+  app.enableCors({
+    origin: (origin, cb) => {
+      if (!origin) return cb(null, true);
+      if (env.corsOrigins.includes(origin)) return cb(null, true);
+      return cb(new Error("CORS blocked"), false);
+    },
+    credentials: true,
+    methods: ["GET","POST","PATCH","PUT","DELETE","OPTIONS"],
+    allowedHeaders: ["Content-Type","Authorization","X-Request-Id","Idempotency-Key"],
+    maxAge: 600
+  });
+
+  app.setGlobalPrefix("v1");
+  app.useGlobalFilters(new HttpExceptionFilter(env));
+  app.enableShutdownHooks();
+
+  if (!env.isProd) {
+    const doc = SwaggerModule.createDocument(app, new DocumentBuilder().setTitle("ShopWithBNS API").setVersion("1.0").build());
+    SwaggerModule.setup("docs", app, doc);
+  }
+
+  return app;
+}
+'@
+
+W "apps/api/src/core/prisma/prisma.service.ts" @'
+import { Injectable, OnApplicationShutdown, OnModuleInit } from "@nestjs/common";
+import { PrismaClient } from "@prisma/client";
+
+@Injectable()
+export class PrismaService extends PrismaClient implements OnModuleInit, OnApplicationShutdown {
+  async onModuleInit() { await this.$connect(); }
+  async onApplicationShutdown() { await this.$disconnect(); }
+}
+'@
+
+W "apps/api/src/core/prisma/prisma.module.ts" @'
+import { Global, Module } from "@nestjs/common";
+import { PrismaService } from "./prisma.service";
+@Global()
+@Module({ providers: [PrismaService], exports: [PrismaService] })
+export class PrismaModule {}
+'@
+
+W "apps/api/src/core/redis/redis.constants.ts" @'
+export const REDIS = Symbol("SHOPBNS_REDIS");
+'@
+
+W "apps/api/src/core/redis/redis.module.ts" @'
+import { Global, Inject, Module, OnApplicationShutdown } from "@nestjs/common";
+import Redis from "ioredis";
+import { EnvService } from "../config/env.service";
+import { REDIS } from "./redis.constants";
+
+class RedisShutdown implements OnApplicationShutdown {
+  constructor(@Inject(REDIS) private readonly redis: Redis) {}
+  async onApplicationShutdown() { await this.redis.quit(); }
+}
+
+@Global()
+@Module({
+  providers: [
+    {
+      provide: REDIS,
+      inject: [EnvService],
+      useFactory: (env: EnvService) => new Redis(env.redisUrl, {
+        maxRetriesPerRequest: 2, enableReadyCheck: true, lazyConnect: false,
+        retryStrategy: (n) => Math.min(n * 100, 2000)
+      })
+    },
+    RedisShutdown
+  ],
+  exports: [REDIS]
+})
+export class RedisModule {}
+'@
+
+W "apps/api/src/core/http/request-ip.ts" @'
+import type { Request } from "express";
+
+export function requestIp(req: Request): string {
+  const f = req.headers["x-forwarded-for"];
+  if (typeof f === "string" && f.length > 0) return f.split(",")[0]!.trim();
+  return req.ip || req.socket.remoteAddress || "unknown";
+}
+'@
+
+W "apps/api/src/core/validation/parse.ts" @'
+import { BadRequestException } from "@nestjs/common";
+import type { ZodType } from "zod";
+
+export function parseWith<T>(schema: ZodType<T>, input: unknown): T {
+  const r = schema.safeParse(input);
+  if (!r.success) {
+    throw new BadRequestException({
+      code: "VALIDATION_ERROR",
+      message: "The request contains invalid data.",
+      details: { issues: r.error.issues.map((i) => ({ field: i.path.join("."), message: i.message })) }
+    });
+  }
+  return r.data;
+}
+'@
+
+# audit
+W "apps/api/src/audit/audit.service.ts" @'
+import { Injectable } from "@nestjs/common";
+import type { Prisma } from "@prisma/client";
+import { PrismaService } from "../core/prisma/prisma.service";
+
+@Injectable()
+export class AuditService {
+  constructor(private readonly prisma: PrismaService) {}
+  async write(input: { actorType: string; actorId?: string; action: string; entityType?: string; entityId?: string; metadata?: Record<string, unknown> }) {
+    await this.prisma.auditLog.create({
+      data: { ...input, metadata: input.metadata as Prisma.InputJsonValue | undefined }
+    });
+  }
+}
+'@
+
+W "apps/api/src/audit/audit.module.ts" @'
+import { Global, Module } from "@nestjs/common";
+import { AuditService } from "./audit.service";
+@Global()
+@Module({ providers: [AuditService], exports: [AuditService] })
+export class AuditModule {}
+'@
+
+# health
+W "apps/api/src/health/health.controller.ts" @'
+import { Controller, Get, HttpException, HttpStatus, Inject } from "@nestjs/common";
+import { PrismaService } from "../core/prisma/prisma.service";
+import { REDIS } from "../core/redis/redis.constants";
+import type Redis from "ioredis";
+import { EnvService } from "../core/config/env.service";
+
+@Controller()
+export class HealthController {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly env: EnvService,
+    @Inject(REDIS) private readonly redis: Redis
+  ) {}
+
+  @Get("health")
+  health() {
+    return { status: "ok", service: "shopbns-api", environment: this.env.nodeEnv, timestamp: new Date().toISOString() };
+  }
+
+  @Get("ready")
+  async ready() {
+    const checks: Record<string, "up"|"down"> = { postgres: "down", redis: "down" };
+    await Promise.allSettled([
+      this.prisma.$queryRaw`SELECT 1`.then(() => { checks.postgres = "up"; }),
+      this.redis.ping().then(() => { checks.redis = "up"; })
+    ]);
+    const ready = Object.values(checks).every((s) => s === "up");
+    if (!ready) {
+      throw new HttpException({ code: "NOT_READY", message: "One or more required services are unavailable.", details: { checks } }, HttpStatus.SERVICE_UNAVAILABLE);
+    }
+    return { status: "ready", checks };
+  }
+}
+'@
+
+W "apps/api/src/health/health.module.ts" @'
+import { Module } from "@nestjs/common";
+import { HealthController } from "./health.controller";
+@Module({ controllers: [HealthController] })
+export class HealthModule {}
+'@
+
+# auth
+W "apps/api/src/auth/auth.types.ts" @'
+export interface AdminSession {
+  adminId: string;
+  createdAt: string;
+  lastSeenAt: string;
+  setupOnly: boolean;
+}
+export interface TotpChallenge {
+  adminId: string;
+  createdAt: string;
+}
+declare global {
+  namespace Express {
+    interface Request {
+      adminSession?: AdminSession;
+      adminSessionId?: string;
+      id?: string;
+    }
+  }
+}
+'@
+
+W "apps/api/src/auth/session.service.ts" @'
+import { Inject, Injectable } from "@nestjs/common";
+import type { Response } from "express";
+import type Redis from "ioredis";
+import { createHash, randomBytes } from "crypto";
+import { REDIS } from "../core/redis/redis.constants";
+import { EnvService } from "../core/config/env.service";
+import type { AdminSession, TotpChallenge } from "./auth.types";
+
+@Injectable()
+export class SessionService {
+  constructor(@Inject(REDIS) private readonly redis: Redis, private readonly env: EnvService) {}
+
+  private hash(v: string) { return createHash("sha256").update(v).digest("hex"); }
+  private sessionKey(id: string) { return `admin:session:${this.hash(id)}`; }
+  private challengeKey(t: string) { return `admin:challenge:${this.hash(t)}`; }
+
+  async createSession(res: Response, adminId: string, setupOnly = false): Promise<void> {
+    const id = randomBytes(32).toString("base64url");
+    const now = new Date().toISOString();
+    const s: AdminSession = { adminId, createdAt: now, lastSeenAt: now, setupOnly };
+    await this.redis.set(this.sessionKey(id), JSON.stringify(s), "EX", this.env.sessionTtlSeconds);
+    res.cookie(this.env.sessionCookieName, id, {
+      httpOnly: true, secure: this.env.cookieSecure, sameSite: this.env.cookieSameSite,
+      maxAge: this.env.sessionTtlSeconds * 1000, path: "/v1", signed: false
+    });
+  }
+
+  async readSession(id: string): Promise<AdminSession | null> {
+    const raw = await this.redis.get(this.sessionKey(id));
+    if (!raw) return null;
+    const s = JSON.parse(raw) as AdminSession;
+    s.lastSeenAt = new Date().toISOString();
+    await this.redis.set(this.sessionKey(id), JSON.stringify(s), "EX", this.env.sessionTtlSeconds);
+    return s;
+  }
+
+  async destroySession(id: string | undefined, res: Response): Promise<void> {
+    if (id) await this.redis.del(this.sessionKey(id));
+    res.clearCookie(this.env.sessionCookieName, {
+      httpOnly: true, secure: this.env.cookieSecure, sameSite: this.env.cookieSameSite, path: "/v1"
+    });
+  }
+
+  async createChallenge(adminId: string): Promise<string> {
+    const token = randomBytes(32).toString("base64url");
+    const c: TotpChallenge = { adminId, createdAt: new Date().toISOString() };
+    await this.redis.set(this.challengeKey(token), JSON.stringify(c), "EX", this.env.challengeTtlSeconds);
+    return token;
+  }
+
+  async consumeChallenge(token: string): Promise<TotpChallenge | null> {
+    const raw = await this.redis.getdel(this.challengeKey(token));
+    return raw ? (JSON.parse(raw) as TotpChallenge) : null;
+  }
+}
+'@
+
+W "apps/api/src/auth/login-limiter.service.ts" @'
+import { Inject, Injectable, HttpException, HttpStatus } from "@nestjs/common";
+import type Redis from "ioredis";
+import { createHash } from "crypto";
+import { REDIS } from "../core/redis/redis.constants";
+import { EnvService } from "../core/config/env.service";
+
+@Injectable()
+export class LoginLimiterService {
+  constructor(@Inject(REDIS) private readonly redis: Redis, private readonly env: EnvService) {}
+
+  private key(kind: string, value: string): string {
+    const d = createHash("sha256").update(value.toLowerCase()).digest("hex");
+    return `limit:admin-login:${kind}:${d}`;
+  }
+
+  async assertAllowed(email: string, ip: string): Promise<void> {
+    const [e, i] = await Promise.all([
+      this.redis.get(this.key("email", email)),
+      this.redis.get(this.key("ip", ip))
+    ]);
+    if (Number(e ?? 0) >= this.env.loginMaxPer15Min || Number(i ?? 0) >= this.env.loginMaxPer15Min * 5) {
+      throw new HttpException(
+        { code: "LOGIN_TEMPORARILY_BLOCKED", message: "Too many login attempts. Try again later." },
+        HttpStatus.TOO_MANY_REQUESTS
+      );
+    }
+  }
+
+  async recordFailure(email: string, ip: string): Promise<void> {
+    await Promise.all([this.bump(this.key("email", email)), this.bump(this.key("ip", ip))]);
+  }
+
+  async clearEmail(email: string): Promise<void> {
+    await this.redis.del(this.key("email", email));
+  }
+
+  private async bump(key: string): Promise<void> {
+    const p = this.redis.multi();
+    p.incr(key);
+    p.expire(key, this.env.loginLockSeconds);
+    await p.exec();
+  }
+}
+'@
+
+W "apps/api/src/auth/admin-auth.service.ts" @'
+import { Injectable, UnauthorizedException, ForbiddenException, ConflictException } from "@nestjs/common";
+import type { Response } from "express";
+import * as argon2 from "argon2";
+import { authenticator } from "otplib";
+import { PrismaService } from "../core/prisma/prisma.service";
+import { EnvService } from "../core/config/env.service";
+import { AuditService } from "../audit/audit.service";
+import { SessionService } from "./session.service";
+import { LoginLimiterService } from "./login-limiter.service";
+import type { AdminLoginBody, AdminVerify2faBody } from "@shopbns/types";
+
+@Injectable()
+export class AdminAuthService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly env: EnvService,
+    private readonly sessions: SessionService,
+    private readonly limiter: LoginLimiterService,
+    private readonly audit: AuditService
+  ) {
+    authenticator.options = { step: 30, window: 1 };
+  }
+
+  async login(input: AdminLoginBody, ip: string, res: Response) {
+    const email = input.email.toLowerCase();
+    await this.limiter.assertAllowed(email, ip);
+    const admin = await this.prisma.adminUser.findUnique({ where: { email } });
+    const valid = admin && (await argon2.verify(admin.passwordHash, input.password).catch(() => false));
+    if (!admin || !valid) {
+      await this.limiter.recordFailure(email, ip);
+      await this.audit.write({ actorType: "ANONYMOUS", action: "ADMIN_LOGIN_FAILED", metadata: { ip } });
+      throw new UnauthorizedException({ code: "INVALID_CREDENTIALS", message: "Email or password is incorrect." });
+    }
+    if (admin.status !== "ACTIVE") {
+      throw new ForbiddenException({ code: "ADMIN_DISABLED", message: "This administrator account is disabled." });
+    }
+    await this.limiter.clearEmail(email);
+    if (!admin.totpConfirmed || !admin.totpSecret) {
+      await this.sessions.createSession(res, admin.id, true);
+      return { status: "totp_setup_required" as const };
+    }
+    const challengeToken = await this.sessions.createChallenge(admin.id);
+    return { status: "totp_required" as const, challengeToken };
+  }
+
+  async verifyTotp(input: AdminVerify2faBody, res: Response) {
+    const c = await this.sessions.consumeChallenge(input.challengeToken);
+    if (!c) throw new UnauthorizedException({ code: "INVALID_CHALLENGE", message: "The login challenge is invalid or expired." });
+    const admin = await this.prisma.adminUser.findUnique({ where: { id: c.adminId } });
+    if (!admin || !admin.totpSecret || !admin.totpConfirmed || !authenticator.check(input.code, admin.totpSecret)) {
+      throw new UnauthorizedException({ code: "INVALID_TOTP", message: "The authentication code is invalid." });
+    }
+    await this.sessions.createSession(res, admin.id);
+    await this.prisma.adminUser.update({ where: { id: admin.id }, data: { lastLoginAt: new Date(), failedLoginCount: 0, lockedUntil: null } });
+    await this.audit.write({ actorType: "ADMIN", actorId: admin.id, action: "ADMIN_LOGIN_SUCCEEDED", entityType: "AdminUser", entityId: admin.id });
+    return { status: "ok" as const };
+  }
+
+  async beginTotpSetup(adminId: string) {
+    const admin = await this.prisma.adminUser.findUniqueOrThrow({ where: { id: adminId } });
+    if (admin.totpConfirmed) throw new ConflictException({ code: "TOTP_ALREADY_CONFIGURED", message: "Two

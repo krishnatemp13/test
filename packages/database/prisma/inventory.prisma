@@ -1,0 +1,37 @@
+model Inventory {
+  variantId     String          @id
+  variant       ProductVariant  @relation(fields: [variantId], references: [id], onDelete: Restrict)
+  onHand        Int             @default(0)
+  held          Int             @default(0)
+  lowStockLevel Int             @default(5)
+  version       Int             @default(1)
+  updatedAt     DateTime        @updatedAt
+  movements     StockMovement[]
+}
+
+model StockMovement {
+  id             String              @id @default(cuid())
+  variantId      String
+  inventory      Inventory           @relation(fields: [variantId], references: [variantId], onDelete: Restrict)
+  previousOnHand Int
+  delta          Int
+  finalOnHand    Int
+  reason         StockMovementReason
+  note           String?
+  orderId        String?
+  actorType      String
+  actorId        String?
+  createdAt      DateTime            @default(now())
+
+  @@index([variantId, createdAt(sort: Desc), id(sort: Desc)])
+}
+
+enum StockMovementReason {
+  RECEIVED
+  DAMAGED
+  COUNTED
+  RETURNED
+  ORDER
+  CANCEL
+  OTHER
+}

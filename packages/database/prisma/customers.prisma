@@ -1,0 +1,89 @@
+model Customer {
+  id                    String                 @id @default(cuid())
+  name                  String
+  email                 String                 @unique
+  emailVerifiedAt       DateTime?
+  whatsappNumber        String?
+  status                CustomerStatus         @default(ACTIVE)
+  blockedAt             DateTime?
+  blockReason           String?
+  wholesaleStatus       WholesaleStatus        @default(NONE)
+  wholesaleReapplyAt    DateTime?
+  version               Int                    @default(1)
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime               @updatedAt
+  notes                 CustomerNote[]
+  wholesaleApplications WholesaleApplication[]
+
+  @@index([createdAt(sort: Desc), id(sort: Desc)])
+  @@index([status, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([wholesaleStatus, createdAt(sort: Desc), id(sort: Desc)])
+}
+
+model CustomerNote {
+  id              String   @id @default(cuid())
+  customerId      String
+  customer        Customer @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  body            String
+  authorAdminId   String
+  createdAt       DateTime @default(now())
+
+  @@index([customerId, createdAt(sort: Desc), id(sort: Desc)])
+}
+
+model WholesaleApplication {
+  id                          String                       @id @default(cuid())
+  customerId                  String
+  customer                    Customer                     @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  businessName                String
+  city                        String
+  state                       String
+  buyerType                   WholesaleBuyerType
+  categoriesInterested        String[]
+  expectedMonthlyOrderValue   WholesaleMonthlyOrderValue?
+  gstNumber                   String?
+  applicantNote               String?
+  status                      WholesaleApplicationStatus   @default(REQUESTED)
+  reviewedAt                  DateTime?
+  reviewedByAdminId           String?
+  decisionReason              String?
+  createdAt                   DateTime                     @default(now())
+  updatedAt                   DateTime                     @updatedAt
+
+  @@index([customerId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([status, createdAt, id])
+  @@index([createdAt, id])
+}
+
+enum CustomerStatus {
+  ACTIVE
+  BLOCKED
+}
+
+enum WholesaleStatus {
+  NONE
+  REQUESTED
+  APPROVED
+  REJECTED
+  REVOKED
+}
+
+enum WholesaleApplicationStatus {
+  REQUESTED
+  APPROVED
+  REJECTED
+}
+
+enum WholesaleBuyerType {
+  RETAIL_SHOP
+  TEMPLE_OR_TRUST
+  EVENT_OR_BULK_GIFTING
+  RESELLER
+  OTHER
+}
+
+enum WholesaleMonthlyOrderValue {
+  UNDER_10000
+  FROM_10000_TO_50000
+  ABOVE_50000
+}
